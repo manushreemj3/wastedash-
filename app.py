@@ -9,6 +9,7 @@ import db
 import quiz_service
 import inspection_service
 import gps_ui
+import navigation_utils
 
 # -----------------------------------------------------------------------------
 # App Configuration & Theme Initialization
@@ -2095,6 +2096,12 @@ def render_collector_dashboard():
         else:
             st.markdown("### Your Active In-Progress Pickup")
             for b in active_jobs:
+                nav = navigation_utils.get_authorized_navigation_details(b, user)
+                pickup_addr_display = (
+                    html.escape(nav["address"])
+                    if nav["address"]
+                    else "<span style='color: #B71C1C;'>Pickup address not provided by customer.</span>"
+                )
                 render_html(f"""
                 <div class="eco-card" style="margin-bottom: 1rem; border-left: 6px solid #0277BD;">
                     <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px;">
@@ -2112,12 +2119,23 @@ def render_collector_dashboard():
                     </div>
 
                     <div style="background: #F8FAF7; border-radius: 12px; padding: 0.9rem 1.1rem; margin: 1rem 0; font-size: 0.9rem;">
-                        <div><b>Location:</b> {html.escape(str(b['address']))}</div>
-                        <div><b>Resident Contact:</b> {html.escape(str(b['customer_name']))} · Phone: <b>{html.escape(str(b['customer_contact']))}</b></div>
+                        <div><b>Pickup Address:</b> {pickup_addr_display}</div>
+                        <div style="margin-top: 4px;"><b>Resident Contact:</b> {html.escape(str(b['customer_name']))} · Phone: <b>{html.escape(str(b['customer_contact']))}</b></div>
                         {f"<div style='margin-top: 4px;'><b>Entry Note:</b> {html.escape(str(b['notes']))}</div>" if b.get('notes') else ""}
                     </div>
                 </div>
                 """)
+
+                if nav["allowed"]:
+                    if nav["url"]:
+                        st.link_button(
+                            "Navigate to Pickup",
+                            nav["url"],
+                            type="primary",
+                            use_container_width=True,
+                        )
+                    else:
+                        st.warning("Pickup address is missing for this booking. Please contact the resident before navigating.")
 
                 render_html("<div style='height: 0.4rem;'></div>")
                 # Live GPS sharing (10s browser Geolocation -> FastAPI; never completes pickup)
