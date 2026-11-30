@@ -1,8 +1,13 @@
+import html
+import io
 import streamlit as st
 from datetime import datetime, date, timedelta
 import textwrap
+from PIL import Image, UnidentifiedImageError
 import styles
 import db
+import quiz_service
+import inspection_service
 
 # -----------------------------------------------------------------------------
 # App Configuration & Theme Initialization
@@ -43,9 +48,7 @@ if "current_page" not in st.session_state:
 if "user_id" not in st.session_state:
     st.session_state.user_id = None
 if "auth_role" not in st.session_state:
-    st.session_state.auth_role = "customer"
-if "auth_mode" not in st.session_state:
-    st.session_state.auth_mode = "login"
+    st.session_state.auth_role = None
 if "quiz_completed" not in st.session_state:
     st.session_state.quiz_completed = False
 if "toast_msg" not in st.session_state:
@@ -63,42 +66,51 @@ def get_current_user():
 
 user = get_current_user()
 
-<<<<<<< HEAD
-
-def is_collector_user(u):
-    """Account type is fixed at registration and can never be switched."""
-    return u is not None and u["role"] == "collector"
-
-
-def home_page_for(u):
-    return "CollectorDashboard" if is_collector_user(u) else "CustomerDashboard"
-
-=======
 def is_collector_user(u):
     """Account type is fixed at registration and cannot be switched."""
     if not u:
         return False
     return (u.get("role") == "collector") or bool(u.get("worker_enabled"))
 
+_quiz_pass_run_cache = {}
+
 def is_quiz_passed(u):
-    """Checks whether user has passed their role-specific mandatory quiz."""
+    """Checks whether user has passed their role-specific mandatory quiz (memoized per rerun)."""
     if not u:
         return False
-    if is_collector_user(u):
-        # Collectors must pass the collector quiz
-        return bool(st.session_state.get("quiz_completed", False)) or db.has_completed_quiz(u["id"], quiz_type="collector")
-    return bool(st.session_state.get("quiz_completed", False)) or db.has_completed_quiz(u["id"], quiz_type="customer")
->>>>>>> 80bdadf (mongodb)
+    uid = u["id"]
+    if st.session_state.get("quiz_completed", False) and str(st.session_state.get("user_id")) == str(uid):
+        return True
+    if uid in _quiz_pass_run_cache:
+        return _quiz_pass_run_cache[uid]
+    qtype = "collector" if is_collector_user(u) else "customer"
+    passed = db.has_completed_quiz(uid, quiz_type=qtype)
+    _quiz_pass_run_cache[uid] = passed
+    if passed and str(st.session_state.get("user_id")) == str(uid):
+        st.session_state.quiz_completed = True
+    return passed
 
 def navigate_to(page_name):
     st.session_state.current_page = page_name
     st.rerun()
 
 
+def _clear_quiz_ui_state():
+    for key in ("ai_quiz_id", "ai_quiz_answers", "ai_quiz_index", "ai_quiz_state", "ai_quiz_state_uid"):
+        st.session_state.pop(key, None)
+
+
 def logout():
     st.session_state.user_id = None
     st.session_state.current_page = "Landing"
     st.session_state.quiz_completed = False
+    _clear_quiz_ui_state()
+    st.session_state.pop("collector_inspection_photos", None)
+    st.session_state.pop("collector_inspection_results", None)
+    st.session_state.pop("cust_active_tab", None)
+    st.session_state.pop("booking_form_nonce", None)
+    st.session_state.pop("coll_active_tab", None)
+    st.session_state.auth_role = None
     st.session_state.toast_msg = "You have been logged out"
     st.rerun()
 
@@ -128,27 +140,15 @@ def render_navbar():
                     navigate_to("Landing")
             with b2:
                 if st.button("Log In / Register", key="nav_auth", type="primary", use_container_width=True):
+                    st.session_state.auth_role = None
                     navigate_to("Auth")
         else:
-<<<<<<< HEAD
-            # Logged-in navigation: own dashboard + Logout. Roles are fixed per account (no switching).
-            _, b1, b2 = st.columns([1.6, 1.4, 0.9])
-=======
             # Logged-in navigation: strictly own dashboard + Logout. Mode switching is removed.
             is_collector = is_collector_user(user)
             quiz_passed = is_quiz_passed(user)
->>>>>>> 80bdadf (mongodb)
 
             b_spacer, b1, b2 = st.columns([0.6, 1.7, 1.0])
             with b1:
-<<<<<<< HEAD
-                if is_collector_user(user):
-                    if st.button("Partner Hub", key="nav_hub", type="primary", use_container_width=True):
-                        navigate_to("CollectorDashboard")
-                else:
-                    if st.button("My Bookings", key="nav_bookings", type="primary", use_container_width=True):
-                        navigate_to("CustomerDashboard")
-=======
                 if is_collector:
                     if quiz_passed:
                         is_hub_active = st.session_state.get("current_page") == "CollectorDashboard"
@@ -165,7 +165,6 @@ def render_navbar():
                     else:
                         if st.button("Mandatory Quiz", key="nav_customer_quiz", type="primary", use_container_width=True):
                             navigate_to("Tutorial")
->>>>>>> 80bdadf (mongodb)
 
             with b2:
                 if st.button("Logout", key="nav_logout", use_container_width=True):
@@ -202,18 +201,8 @@ def render_landing_page():
         b_col1, b_col2 = st.columns(2)
         with b_col1:
             if st.button("Book a Pickup", key="hero_book", type="primary", use_container_width=True):
-<<<<<<< HEAD
-                st.session_state.auth_role = "customer"
-                st.session_state.toast_msg = "Please log in or sign up as a Customer to schedule your pickup"
-                navigate_to("Auth")
-        with b_col2:
-            if st.button("Become a Collector", key="hero_collect", type="secondary", use_container_width=True):
-                st.session_state.auth_role = "collector"
-                st.session_state.toast_msg = "Join WasteDash as a Collection Partner"
-                navigate_to("Auth")
-=======
                 if user is None:
-                    st.session_state.auth_mode = "login"
+                    st.session_state.auth_role = "customer"
                     st.session_state.toast_msg = "Please log in or sign up to schedule your pickup"
                     navigate_to("Auth")
                 elif is_collector_user(user):
@@ -228,8 +217,7 @@ def render_landing_page():
         with b_col2:
             if st.button("Become a Collector", key="hero_collect", type="secondary", use_container_width=True):
                 if user is None:
-                    st.session_state.auth_mode = "signup"
-                    st.session_state.signup_role = "collector"
+                    st.session_state.auth_role = "collector"
                     st.session_state.toast_msg = "Join WasteDash as a Collection Partner"
                     navigate_to("Auth")
                 elif is_collector_user(user):
@@ -237,7 +225,6 @@ def render_landing_page():
                 else:
                     st.warning("⚠️ Each account has a fixed role. You are signed in as a Customer. To collect waste, please register a separate Collector account.")
         render_html("<div style='height: 0.6rem;'></div>")
->>>>>>> 80bdadf (mongodb)
 
         # Key Features Row
         render_html("""
@@ -402,20 +389,14 @@ def render_landing_page():
 
         render_html("<div style='height: 0.8rem;'></div>")
         if st.button("Register as a Collector Partner", key="earn_btn", type="primary", use_container_width=True):
-<<<<<<< HEAD
-            st.session_state.auth_role = "collector"
-            navigate_to("Auth")
-=======
             if user is None:
-                st.session_state.auth_mode = "signup"
-                st.session_state.signup_role = "collector"
+                st.session_state.auth_role = "collector"
                 navigate_to("Auth")
             elif is_collector_user(user):
                 navigate_to("CollectorDashboard")
             else:
                 st.warning("⚠️ You are signed in as a Customer. Accounts have fixed roles. To collect waste, please register a separate Collector account.")
         render_html("<div style='height: 0.6rem;'></div>")
->>>>>>> 80bdadf (mongodb)
 
     with col_banner_right:
         render_html("""
@@ -497,34 +478,80 @@ def render_landing_page():
 # PAGE 2: Dedicated Authentication Screen (Login / Register)
 # -----------------------------------------------------------------------------
 def render_auth_page():
-    render_html("""
-    <div style="max-width: 580px; margin: 1.5rem auto 1rem auto; text-align: center;">
-        <span class="category-badge wet" style="background:#EAF7EE; color:#1B4332;">ACCOUNT ACCESS</span>
-        <h2 style="font-size: 2.2rem; color: #16382B; margin: 0.4rem 0 0.5rem 0;">Welcome to WasteDash</h2>
-        <p style="color: #52796F; font-size: 1rem;">Customer and Collector accounts are separate. Choose how you want to sign in.</p>
+    role = st.session_state.get("auth_role")
+
+    # Step 1: Role selection screen (Customer vs Collector)
+    if role not in ("customer", "collector"):
+        render_html("""
+        <div style="max-width: 660px; margin: 1.5rem auto 1.6rem auto; text-align: center;">
+            <span class="category-badge wet" style="background:#EAF7EE; color:#1B4332;">CHOOSE ACCOUNT TYPE</span>
+            <h2 style="font-size: 2.2rem; color: #16382B; margin: 0.4rem 0 0.5rem 0;">Continue as Customer or Collector</h2>
+            <p style="color: #52796F; font-size: 1rem;">
+                Customer and Collector accounts are separate and fixed at registration. Select how you want to use WasteDash.
+            </p>
+        </div>
+        """)
+
+        _, role_col1, role_col2, _ = st.columns([0.1, 0.4, 0.4, 0.1], gap="large")
+        with role_col1:
+            render_html("""
+            <div class="eco-card" style="text-align: center; border-top: 5px solid #2D6A4F; margin-bottom: 0.8rem;">
+                <span class="role-badge role-badge-customer">HOUSEHOLD / RESIDENT</span>
+                <h3 style="color: #16382B; margin: 0.8rem 0 0.5rem 0; font-size: 1.45rem;">Customer</h3>
+                <p style="color: #52796F; font-size: 0.92rem; line-height: 1.55; margin-bottom: 0.4rem;">
+                    Schedule doorstep waste pickups, track live collection status, and keep your neighborhood clean.
+                </p>
+            </div>
+            """)
+            if st.button("Continue as Customer →", key="choose_role_customer", type="primary", use_container_width=True):
+                st.session_state.auth_role = "customer"
+                st.rerun()
+
+        with role_col2:
+            render_html("""
+            <div class="eco-card" style="text-align: center; border-top: 5px solid #1565C0; margin-bottom: 0.8rem;">
+                <span class="role-badge role-badge-collector">COLLECTION PARTNER</span>
+                <h3 style="color: #16382B; margin: 0.8rem 0 0.5rem 0; font-size: 1.45rem;">Collector</h3>
+                <p style="color: #52796F; font-size: 0.92rem; line-height: 1.55; margin-bottom: 0.4rem;">
+                    Accept neighborhood pickup requests, verify waste segregation at the doorstep, and earn per trip.
+                </p>
+            </div>
+            """)
+            if st.button("Continue as Collector →", key="choose_role_collector", type="primary", use_container_width=True):
+                st.session_state.auth_role = "collector"
+                st.rerun()
+
+        render_html("<div style='height: 1.6rem;'></div>")
+        _, back_c, _ = st.columns([0.3, 0.4, 0.3])
+        with back_c:
+            if st.button("Return to Homepage", key="role_back_home_btn", use_container_width=True):
+                navigate_to("Landing")
+        return
+
+    # Step 2: Dedicated Login / Sign Up screen for the chosen role
+    role_name = "Collector" if role == "collector" else "Customer"
+    badge_text = "COLLECTOR PORTAL" if role == "collector" else "CUSTOMER PORTAL"
+    subtitle = (
+        "Log in or create a Collection Partner account to accept neighborhood pickups."
+        if role == "collector"
+        else "Log in or create a Customer account to schedule doorstep waste pickups."
+    )
+
+    render_html(f"""
+    <div style="max-width: 580px; margin: 1.2rem auto 1rem auto; text-align: center;">
+        <span class="category-badge wet" style="background:#EAF7EE; color:#1B4332;">{badge_text}</span>
+        <h2 style="font-size: 2.1rem; color: #16382B; margin: 0.4rem 0 0.5rem 0;">{role_name} Access</h2>
+        <p style="color: #52796F; font-size: 1rem;">{subtitle}</p>
     </div>
     """)
 
     auth_col1, auth_col2, auth_col3 = st.columns([0.15, 0.7, 0.15])
     with auth_col2:
-        role_labels = ["Customer Login", "Collector Login"]
-        current_role = st.session_state.get("auth_role", "customer")
-        picked = st.radio(
-            "Sign in as:",
-            options=role_labels,
-            index=1 if current_role == "collector" else 0,
-            horizontal=True,
-            label_visibility="collapsed",
-        )
-        role = "collector" if picked == "Collector Login" else "customer"
-        st.session_state.auth_role = role
-        role_name = "Collector" if role == "collector" else "Customer"
+        if st.button("← Change Account Type (Customer / Collector)", key="auth_change_role_btn", use_container_width=True):
+            st.session_state.auth_role = None
+            st.rerun()
 
-        if role == "collector":
-            st.caption("Collection Partner portal: accept pickup requests and earn.")
-        else:
-            st.caption("Customer portal: book doorstep waste pickups.")
-
+        render_html("<div style='height: 0.4rem;'></div>")
         tab_login, tab_signup = st.tabs([f"{role_name} Log In", f"Create {role_name} Account"])
 
         with tab_login:
@@ -547,9 +574,6 @@ def render_auth_page():
                     else:
                         st.session_state.user_id = found["id"]
                         st.session_state.toast_msg = f"Welcome back, {found['name']}"
-<<<<<<< HEAD
-                        navigate_to(home_page_for(found))
-=======
                         if is_quiz_passed(found):
                             if is_collector_user(found):
                                 navigate_to("CollectorDashboard")
@@ -561,19 +585,10 @@ def render_auth_page():
                             else:
                                 st.session_state.toast_msg = "Please complete the mandatory quiz to activate your booking privileges"
                             navigate_to("Tutorial")
-                    else:
-                        st.error("Invalid credentials. Please verify your email/phone and password.")
->>>>>>> 80bdadf (mongodb)
 
             # Quick demo login for the selected role
             render_html("<div style='text-align: center; color: #718F83; font-size: 0.85rem; margin: 1.4rem 0 0.8rem 0;'>Instant Demo Sign-in for Evaluation:</div>")
-<<<<<<< HEAD
             if role == "customer":
-=======
-            render_html("<div style='height: 0.3rem;'></div>")
-            demo_col1, demo_col2 = st.columns(2)
-            with demo_col1:
->>>>>>> 80bdadf (mongodb)
                 if st.button("Demo Customer (Rahul)", key="demo_cust_btn", use_container_width=True):
                     found = db.get_user_by_contact("rahul@wastedash.in") or db.get_user_by_contact("rahul@ecogo.in")
                     if found and found["role"] == "customer":
@@ -593,20 +608,24 @@ def render_auth_page():
             render_html("<div style='height: 0.6rem;'></div>")
             with st.form(f"signup_form_{role}"):
                 new_name = st.text_input("Full Name", placeholder="e.g. Ananya Rao")
-                new_contact = st.text_input("Email or Phone Number", placeholder="e.g. ananya@example.com or 9876543210")
+                new_contact = st.text_input("Email Address", placeholder="e.g. ananya@example.com")
+                new_phone = st.text_input("Phone Number", placeholder="e.g. +91 9876543210")
                 new_pass = st.text_input("Create Password (min. 8 characters)", type="password")
                 new_pass_confirm = st.text_input("Confirm Password", type="password")
                 signup_submit = st.form_submit_button(f"Create My {role_name} Account", type="primary", use_container_width=True)
 
             if signup_submit:
-                if not new_name.strip() or not new_contact.strip() or not new_pass:
-                    st.error("Please fill in all required fields.")
+                phone_digits = "".join(ch for ch in new_phone if ch.isdigit())
+                if not new_name.strip() or not new_contact.strip() or not new_phone.strip() or not new_pass:
+                    st.error("Please fill in all required fields, including your phone number.")
+                elif len(phone_digits) < 10 or len(phone_digits) > 15:
+                    st.error("Please enter a valid phone number (10–15 digits).")
                 elif len(new_pass) < 8:
                     st.error("Password must be at least 8 characters long.")
                 elif new_pass != new_pass_confirm:
                     st.error("Passwords do not match. Please re-type.")
                 else:
-                    existing = db.get_user_by_contact(new_contact)
+                    existing = db.get_user_by_contact(new_contact) or db.get_user_by_contact(new_phone)
                     if existing:
                         st.error("An account with this email or phone number already exists.")
                     else:
@@ -615,16 +634,23 @@ def render_auth_page():
                             contact=new_contact,
                             password=new_pass,
                             role=role,
-                            worker_enabled=1 if role == "collector" else 0
+                            worker_enabled=1 if role == "collector" else 0,
+                            phone=new_phone.strip(),
                         )
                         st.session_state.user_id = user_id
-                        st.session_state.toast_msg = f"Account created. Welcome, {new_name.split()[0]}"
-                        if is_worker:
+                        st.session_state.quiz_completed = False
+                        _clear_quiz_ui_state()
+                        if role == "collector":
                             st.session_state.toast_msg = "Welcome! Please pass the mandatory Collector Onboarding Quiz to start accepting jobs."
-                            navigate_to("Tutorial")
                         else:
-                            st.session_state.toast_msg = "Welcome! Please pass the mandatory quiz to unlock collection bookings."
-                            navigate_to("Tutorial")
+                            # Generate and persist the customer's personalized 5-question AI quiz
+                            # (falls back cleanly if Groq is unavailable so registration always succeeds)
+                            try:
+                                quiz_service.generate_quiz_for_customer(user_id)
+                            except Exception:
+                                pass
+                            st.session_state.toast_msg = "Welcome! Please pass the mandatory 5-question quiz (4/5+) to unlock collection bookings."
+                        navigate_to("Tutorial")
 
         render_html("<div style='height: 1.2rem;'></div>")
         if st.button("Return to Homepage", key="back_home_btn", use_container_width=True):
@@ -698,101 +724,234 @@ def _render_customer_quiz():
 
     render_html("<div style='height: 2rem;'></div>")
 
-    render_html("""
-    <div style="max-width: 800px; margin: 0 auto; background: #FFFFFF; border: 1px solid #E3ECE5; border-radius: 22px; padding: 2rem 2.2rem; box-shadow: 0 8px 24px rgba(22, 62, 47, 0.05);">
-        <h3 style="color: #16382B; margin-top: 0; font-size: 1.4rem;">Knowledge Check (3 Questions)</h3>
-        <p style="color: #52796F; font-size: 0.95rem; margin-bottom: 1.5rem;">Answer these 3 practical questions to certify your account for collection bookings.</p>
-    </div>
-    """)
+    # Load persisted AI quiz state (cached in session during in-page navigation; reloads from MongoDB on page refresh)
+    if (
+        st.session_state.get("ai_quiz_state") is not None
+        and str(st.session_state.get("ai_quiz_state_uid")) == str(user["id"])
+    ):
+        quiz_state = st.session_state.ai_quiz_state
+    else:
+        try:
+            quiz_state = quiz_service.get_customer_quiz_state(user["id"])
+            st.session_state.ai_quiz_state = quiz_state
+            st.session_state.ai_quiz_state_uid = user["id"]
+        except quiz_service.QuizServiceError as exc:
+            st.error(str(exc))
+            return
+        except Exception as exc:
+            st.error(f"Unable to load your waste segregation quiz right now: {exc}")
+            return
 
-    with st.form("quiz_form"):
-        q1 = st.radio(
-            "1. Where should banana peels, apple cores, and coffee grounds be placed?",
-            options=[
-                "In the Blue Dry Waste bin with cardboard",
-                "In the Green Wet Waste bin (Organic)",
-                "In the Sanitary Waste pouch"
-            ],
-            index=None
-        )
+    quiz_id = quiz_state["quiz_id"]
+    quiz_status = quiz_state["status"]
+
+    if quiz_status == "in_progress":
+        questions = quiz_state["questions"]
+        total_q = len(questions)
+
+        # Initialize / sync session state for this quiz (restoring saved draft answers on refresh)
+        if st.session_state.get("ai_quiz_id") != quiz_id:
+            st.session_state.ai_quiz_id = quiz_id
+            st.session_state.ai_quiz_answers = dict(quiz_state.get("draft_answers") or {})
+            st.session_state.ai_quiz_index = 0
+
+        answers_map = st.session_state.ai_quiz_answers
+        current_idx = max(0, min(int(st.session_state.get("ai_quiz_index", 0)), total_q - 1))
+        answered_count = sum(1 for q in questions if answers_map.get(q["id"]) is not None)
+
+        render_html(f"""
+        <div style="max-width: 860px; margin: 0 auto 1.2rem auto; background: #FFFFFF; border: 1px solid #E3ECE5; border-radius: 22px; padding: 1.8rem 2rem; box-shadow: 0 8px 24px rgba(22, 62, 47, 0.05);">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                <div>
+                    <h3 style="color: #16382B; margin: 0; font-size: 1.4rem;">Knowledge Check ({total_q} Questions)</h3>
+                    <p style="color: #52796F; font-size: 0.94rem; margin: 0.3rem 0 0 0;">
+                        Answer all {total_q} practical waste segregation scenarios. Score at least <b>{quiz_service.PASS_THRESHOLD}/{total_q}</b> to unlock doorstep pickups.
+                    </p>
+                </div>
+                <div style="background: #EAF7EE; color: #1B4332; padding: 0.45rem 0.95rem; border-radius: 999px; font-size: 0.84rem; font-weight: 700;">
+                    Question {current_idx + 1} of {total_q} &nbsp;·&nbsp; {answered_count}/{total_q} Answered
+                </div>
+            </div>
+        </div>
+        """)
+
+        st.progress(answered_count / total_q if total_q else 0.0)
+
+        # Quick Question Navigation Pills
+        nav_cols = st.columns(total_q)
+        for i, q_item in enumerate(questions):
+            is_curr = i == current_idx
+            is_ans = answers_map.get(q_item["id"]) is not None
+            pill_label = f"Q{i + 1} {'✓' if is_ans else ''}".strip()
+            with nav_cols[i]:
+                if st.button(
+                    pill_label,
+                    key=f"ai_quiz_nav_{quiz_id}_{i}",
+                    type="primary" if is_curr else "secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state.ai_quiz_index = i
+                    st.rerun()
 
         render_html("<div style='height: 0.8rem;'></div>")
 
-        q2 = st.radio(
-            "2. You finished a cardboard delivery package and rinsed out a plastic water bottle. Where do they belong?",
-            options=[
-                "In the Green Wet Waste bin",
-                "In the Blue Dry Waste bin (Recyclable)",
-                "Mixed together with food leftovers"
-            ],
-            index=None
+        # Active Question Card
+        curr_q = questions[current_idx]
+        curr_qid = curr_q["id"]
+        curr_options = curr_q["options"]
+        curr_cat = html.escape(curr_q.get("category", "Waste Segregation"))
+        curr_text = html.escape(curr_q["question"])
+
+        render_html(f"""
+        <div class="eco-card" style="margin-bottom: 1rem; border-left: 5px solid #2D6A4F;">
+            <span class="category-badge wet" style="background:#EAF7EE; color:#1B4332; font-size:0.75rem;">{curr_cat}</span>
+            <h4 style="color: #16382B; margin: 0.65rem 0 0.2rem 0; font-size: 1.15rem; line-height: 1.45;">
+                {current_idx + 1}. {curr_text}
+            </h4>
+        </div>
+        """)
+
+        saved_choice = answers_map.get(curr_qid)
+        selected_idx = st.radio(
+            f"Select your answer for Question {current_idx + 1}",
+            options=list(range(len(curr_options))),
+            index=saved_choice if (isinstance(saved_choice, int) and 0 <= saved_choice < len(curr_options)) else None,
+            format_func=lambda idx: curr_options[idx],
+            key=f"ai_quiz_radio_{quiz_id}_{curr_qid}",
+            label_visibility="collapsed",
         )
+
+        if selected_idx is not None and answers_map.get(curr_qid) != selected_idx:
+            answers_map[curr_qid] = int(selected_idx)
+            st.session_state.ai_quiz_answers = answers_map
+            if st.session_state.get("ai_quiz_state"):
+                st.session_state.ai_quiz_state["draft_answers"] = dict(answers_map)
+            try:
+                quiz_service.save_draft_answer(user["id"], quiz_id, answers_map)
+            except Exception:
+                pass
+            st.rerun()
 
         render_html("<div style='height: 0.8rem;'></div>")
 
-        q3 = st.radio(
-            "3. What is the correct protocol for disposing of sanitary items (diapers, pads)?",
-            options=[
-                "Toss loosely into the open dry recyclables bin",
-                "Flush them down the household toilet",
-                "Wrap securely in newspaper/paper pouch and label as Sanitary Waste"
-            ],
-            index=None
-        )
+        # Previous / Next / Submit Controls
+        ctrl_prev, ctrl_mid, ctrl_next = st.columns([1, 1.4, 1])
+        with ctrl_prev:
+            if st.button(
+                "← Previous",
+                key=f"ai_quiz_prev_{quiz_id}",
+                disabled=(current_idx == 0),
+                use_container_width=True,
+            ):
+                st.session_state.ai_quiz_index = max(0, current_idx - 1)
+                st.rerun()
+
+        with ctrl_next:
+            if current_idx < total_q - 1:
+                if st.button(
+                    "Next →",
+                    key=f"ai_quiz_next_{quiz_id}",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    st.session_state.ai_quiz_index = min(total_q - 1, current_idx + 1)
+                    st.rerun()
+
+        with ctrl_mid:
+            all_answered = answered_count == total_q
+            if st.button(
+                "Submit Quiz & Verify",
+                key=f"ai_quiz_submit_{quiz_id}",
+                type="primary",
+                disabled=not all_answered,
+                use_container_width=True,
+            ):
+                try:
+                    result = quiz_service.submit_customer_quiz(
+                        customer_id=user["id"],
+                        quiz_id=quiz_id,
+                        answers=answers_map,
+                    )
+                    st.session_state.quiz_completed = bool(result["passed"])
+                    _clear_quiz_ui_state()
+                    st.rerun()
+                except quiz_service.QuizServiceError as exc:
+                    st.error(str(exc))
+
+        if answered_count < total_q:
+            missing_nums = [str(i + 1) for i, q in enumerate(questions) if answers_map.get(q["id"]) is None]
+            st.caption(f"Answer remaining question(s) {', '.join(missing_nums)} to enable submission.")
+
+    else:
+        # Completed Quiz State (Graded exclusively on backend)
+        score = quiz_state["score"]
+        total_q = quiz_state["total"]
+        passed = quiz_state["passed"]
+        review_items = quiz_state.get("review", [])
+
+        if passed:
+            st.session_state.quiz_completed = True
+            st.success(f"Passed! You scored {score}/{total_q}. You are certified for WasteDash collection bookings.")
+        else:
+            st.session_state.quiz_completed = False
+            st.error(
+                f"Score: {score}/{total_q} (Pass mark: {quiz_service.PASS_THRESHOLD}/{total_q}). "
+                "Doorstep pickup booking remains locked. Review all explanations below and try a new quiz."
+            )
+
+        if not passed:
+            if st.button("Start New Quiz Attempt", key="ai_quiz_retake_top", type="primary", use_container_width=True):
+                try:
+                    quiz_service.start_retake_quiz(user["id"])
+                    _clear_quiz_ui_state()
+                    st.rerun()
+                except quiz_service.QuizServiceError as exc:
+                    st.error(str(exc))
 
         render_html("<div style='height: 1rem;'></div>")
-        quiz_submit = st.form_submit_button("Submit Answers & Verify", type="primary", use_container_width=True)
+        st.markdown("### Detailed Review & Explanations")
 
-    if quiz_submit:
-        if None in (q1, q2, q3):
-            st.warning("Please select an answer for all 3 questions before submitting.")
-        else:
-            ans1_correct = "Green Wet Waste bin" in q1
-            ans2_correct = "Blue Dry Waste bin" in q2
-            ans3_correct = "Wrap securely in newspaper" in q3
+        for idx, item in enumerate(review_items, start=1):
+            is_ok = item["is_correct"]
+            border_color = "#2E7D32" if is_ok else "#C62828"
+            badge_bg = "#E8F5E9" if is_ok else "#FFEBEE"
+            badge_fg = "#2E7D32" if is_ok else "#C62828"
+            badge_text = "CORRECT" if is_ok else "INCORRECT"
 
-            score = sum([ans1_correct, ans2_correct, ans3_correct])
-            db.record_quiz_result(user["id"], score, 3, quiz_type="customer")
+            q_text = html.escape(item["question"])
+            user_ans = html.escape(item["selected_option"] or "No answer selected")
+            correct_ans = html.escape(item["correct_option"])
+            explanation = html.escape(item["explanation"])
 
-            if score == 3:
-                st.success("Perfect 3/3! You are certified for WasteDash collection bookings.")
-                st.session_state.quiz_completed = True
-            elif score >= 2:
-                st.success(f"Great job! You scored {score}/3. You are certified for WasteDash bookings.")
-                st.session_state.quiz_completed = True
-            else:
-                st.error(f"Score: {score}/3. You need at least 2/3 correct to pass. Doorstep pickup booking remains locked. Please review the material and try again.")
-                st.session_state.quiz_completed = False
-
-            st.markdown("#### Review & Explanations:")
-            if ans1_correct:
-                st.markdown("**Question 1 [Correct]:** Fruit peels and vegetable scraps are biodegradable organic waste that decompose into rich compost.")
-            else:
-                st.markdown("**Question 1 [Review]:** Banana peels and coffee grounds are **Wet Waste (Green bin)**, never dry recycling.")
-
-            if ans2_correct:
-                st.markdown("**Question 2 [Correct]:** Rinsed plastics and dry cardboard are valuable recyclables for the Blue bin.")
-            else:
-                st.markdown("**Question 2 [Review]:** Clean, dry packaging materials belong in **Dry Waste (Blue bin)**.")
-
-            if ans3_correct:
-                st.markdown("**Question 3 [Correct]:** Sanitary waste must always be securely wrapped to protect sanitation workers from infection.")
-            else:
-                st.markdown("**Question 3 [Review]:** Sanitary waste must be **wrapped securely in paper** and segregated. Never flush or mix loose.")
+            render_html(f"""
+            <div class="eco-card" style="margin-bottom: 1rem; border-left: 5px solid {border_color};">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <span style="background: {badge_bg}; color: {badge_fg}; padding: 0.28rem 0.75rem; border-radius: 999px; font-size: 0.75rem; font-weight: 800;">
+                        Q{idx} · {badge_text}
+                    </span>
+                </div>
+                <h4 style="color: #16382B; margin: 0.65rem 0 0.6rem 0; font-size: 1.05rem; line-height: 1.45;">
+                    {idx}. {q_text}
+                </h4>
+                <div style="font-size: 0.9rem; line-height: 1.55; color: #2F4F3E;">
+                    <div><b>Your Answer:</b> <span style="color: {badge_fg}; font-weight: 600;">{user_ans}</span></div>
+                    <div><b>Correct Answer:</b> <span style="color: #1B4332; font-weight: 700;">{correct_ans}</span></div>
+                    <div style="margin-top: 0.5rem; background: #F4F9F5; border-radius: 10px; padding: 0.65rem 0.9rem; color: #355245;">
+                        <b>Explanation:</b> {explanation}
+                    </div>
+                </div>
+            </div>
+            """)
 
     quiz_passed = is_quiz_passed(user)
     if quiz_passed:
         render_html("<div style='height: 1.2rem;'></div>")
-<<<<<<< HEAD
-        if st.button("Continue to Dashboard", type="primary", use_container_width=True):
-            navigate_to(home_page_for(user))
-=======
-        if st.button("Continue to Customer Dashboard →", type="primary", use_container_width=True):
+        if st.button("Continue to Customer Dashboard →", key="ai_quiz_continue_bottom", type="primary", use_container_width=True):
             navigate_to("CustomerDashboard")
     else:
-        render_html("""
+        render_html(f"""
         <div style="margin-top: 1.5rem; text-align: center; color: #7F4D0E; font-size: 0.92rem; background: #FFFBEB; border: 1px solid #FDE68A; padding: 0.9rem 1.2rem; border-radius: 14px; max-width: 800px; margin-left: auto; margin-right: auto;">
-            🔒 <b>Mandatory Onboarding:</b> This quiz cannot be skipped. Complete the 3 questions with at least 2/3 correct to unlock your doorstep pickup booking privileges.
+            🔒 <b>Mandatory Onboarding:</b> This quiz cannot be skipped. Score at least {quiz_service.PASS_THRESHOLD}/{quiz_service.TOTAL_QUESTIONS} to unlock your doorstep pickup booking privileges.
         </div>
         """)
 
@@ -949,7 +1108,6 @@ def _render_collector_quiz():
         </div>
         """)
 
->>>>>>> 80bdadf (mongodb)
 
 # -----------------------------------------------------------------------------
 # PAGE 4: Customer Dashboard & Pickup Booking
@@ -965,11 +1123,53 @@ def render_customer_dashboard():
         navigate_to("Tutorial")
         return
 
+    # Live MongoDB compliance, suspension & rewards summary
+    compliance = inspection_service.get_customer_compliance_overview(user["id"])
+    rewards = db.get_customer_rewards_summary(user["id"])
+    suspension_status = compliance["suspension"]
+    is_suspended = bool(suspension_status.get("is_suspended", False))
+    violation_count = int(compliance["violation_count"])
+    violation_threshold = int(compliance["violation_threshold"])
+    customer_violations = compliance["violations"]
+    points_balance = int(rewards["points_balance"])
+    perfect_count = int(rewards["perfect_collections_count"])
+
     # Welcome Header & Metrics
     first_name = user["name"].split()[0]
     my_bookings = db.get_bookings_for_customer(user["id"])
-    active_bookings = [b for b in my_bookings if b["status"] in ("Open", "Accepted", "Picked up")]
-    completed_bookings = [b for b in my_bookings if b["status"] == "Completed"]
+    active_bookings = [b for b in my_bookings if b["status"] in ("Open", "open") or b["status"] in db.ACTIVE_BOOKING_STATUSES]
+    completed_bookings = [b for b in my_bookings if b["status"] in db.COMPLETED_BOOKING_STATUSES]
+
+    if is_suspended:
+        exp_str = html.escape(str(suspension_status.get("expires_at") or ""))
+        start_str = html.escape(str(suspension_status.get("started_at") or ""))
+        reason_str = html.escape(str(suspension_status.get("reason") or "Repeated confirmed waste segregation violations."))
+        rel_pids = ", ".join(f"#{p}" for p in (suspension_status.get("related_pickup_ids") or []))
+        render_html(f"""
+        <div style="background: #FFEBEE; border: 2px solid #EF9A9A; border-radius: 18px; padding: 1.25rem 1.5rem; margin-bottom: 1.4rem; color: #7F1D1D;">
+            <div style="font-size: 0.78rem; font-weight: 800; letter-spacing: 0.04em; color: #B71C1C; text-transform: uppercase;">
+                ACCOUNT TEMPORARILY SUSPENDED (1 HOUR)
+            </div>
+            <div style="font-size: 1.05rem; font-weight: 700; margin-top: 0.35rem;">
+                New pickup bookings are disabled until {exp_str}
+            </div>
+            <div style="font-size: 0.9rem; margin-top: 0.4rem; line-height: 1.5;">
+                <b>Reason:</b> {reason_str}<br>
+                <b>Started:</b> {start_str} &nbsp;|&nbsp; <b>Expires:</b> {exp_str}
+                {f"<br><b>Related Pickups:</b> {html.escape(rel_pids)}" if rel_pids else ""}
+            </div>
+            <div style="font-size: 0.84rem; margin-top: 0.45rem; color: #991B1B;">
+                Your booking access will be restored automatically once the 1-hour suspension expires.
+            </div>
+        </div>
+        """)
+    elif violation_count > 0:
+        render_html(f"""
+        <div style="background: #FFF8E1; border: 1px solid #FFD54F; border-radius: 16px; padding: 1rem 1.35rem; margin-bottom: 1.3rem; color: #6D4C00; font-size: 0.9rem;">
+            <b>Segregation Notice:</b> You have <b>{violation_count} of {violation_threshold}</b> confirmed segregation violation(s) on distinct pickups.
+            Reaching {violation_threshold} distinct pickups triggers an automatic 1-hour booking suspension. Review details in the <b>Violations &amp; Status</b> tab.
+        </div>
+        """)
 
     render_html(f"""
     <div style="background: linear-gradient(135deg, #184230 0%, #2D6A4F 100%); border-radius: 24px; padding: 2.2rem 2.4rem; color: white; margin-bottom: 2rem; box-shadow: 0 12px 36px rgba(22, 62, 47, 0.12);">
@@ -978,31 +1178,83 @@ def render_customer_dashboard():
                 <span class="role-badge role-badge-customer" style="margin-bottom: 0.6rem;">MY BOOKINGS</span>
                 <h1 style="color: white; margin: 0.3rem 0; font-size: clamp(1.8rem, 3.5vw, 2.4rem);">My Bookings · {first_name}</h1>
                 <p style="color: #D8F3DC; font-size: 1rem; margin: 0; max-width: 600px;">
-                    Track your active waste collection requests, schedule a new pickup, and view completed history.
+                    Track your active waste collection requests, schedule a new pickup, and view segregation compliance.
                 </p>
             </div>
-            <div style="display: flex; gap: 12px;">
-                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.4rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
+            <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.3rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
                     <div style="font-size: 1.8rem; font-weight: 800; color: #FFFFFF; font-family: 'Outfit';">{len(my_bookings)}</div>
                     <div style="font-size: 0.78rem; color: #D8F3DC; font-weight: 600; text-transform: uppercase;">Total Pickups</div>
                 </div>
-                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.4rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
+                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.3rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
                     <div style="font-size: 1.8rem; font-weight: 800; color: #74C69D; font-family: 'Outfit';">{len(active_bookings)}</div>
                     <div style="font-size: 0.78rem; color: #D8F3DC; font-weight: 600; text-transform: uppercase;">Active Jobs</div>
                 </div>
-                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.4rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
+                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.3rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
                     <div style="font-size: 1.8rem; font-weight: 800; color: #95D5B2; font-family: 'Outfit';">{len(completed_bookings) * 5} kg</div>
                     <div style="font-size: 0.78rem; color: #D8F3DC; font-weight: 600; text-transform: uppercase;">Waste Diverted</div>
+                </div>
+                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.3rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
+                    <div style="font-size: 1.8rem; font-weight: 800; color: #FFE082; font-family: 'Outfit';">{points_balance}</div>
+                    <div style="font-size: 0.78rem; color: #D8F3DC; font-weight: 600; text-transform: uppercase;">Reward Points</div>
+                </div>
+                <div style="background: rgba(255,255,255,0.12); border-radius: 16px; padding: 0.9rem 1.3rem; text-align: center; border: 1px solid rgba(255,255,255,0.2);">
+                    <div style="font-size: 1.8rem; font-weight: 800; color: {'#FF8A80' if violation_count > 0 else '#B7E4C7'}; font-family: 'Outfit';">{violation_count}/{violation_threshold}</div>
+                    <div style="font-size: 0.78rem; color: #D8F3DC; font-weight: 600; text-transform: uppercase;">Violations</div>
                 </div>
             </div>
         </div>
     </div>
     """)
 
-    # 2 Tabs: "My Bookings & Live Tracking" vs "Schedule a New Pickup"
-    cust_tab1, cust_tab2 = st.tabs([f"My Bookings & Live Tracking ({len(my_bookings)})", "Schedule a New Pickup"])
+    # Stateful 4-tab navigation so submitting a booking programmatically switches to "My Bookings & Live Tracking"
+    if "cust_active_tab" not in st.session_state:
+        st.session_state.cust_active_tab = "bookings"
+    if "booking_form_nonce" not in st.session_state:
+        st.session_state.booking_form_nonce = 0
 
-    with cust_tab1:
+    active_tab = st.session_state.cust_active_tab
+    tcol1, tcol2, tcol3, tcol4 = st.columns(4)
+    with tcol1:
+        if st.button(
+            f"My Bookings ({len(my_bookings)})",
+            key="cust_nav_bookings",
+            type="primary" if active_tab == "bookings" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.cust_active_tab = "bookings"
+            st.rerun()
+    with tcol2:
+        if st.button(
+            "Schedule a New Pickup",
+            key="cust_nav_schedule",
+            type="primary" if active_tab == "schedule" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.cust_active_tab = "schedule"
+            st.rerun()
+    with tcol3:
+        if st.button(
+            f"My Rewards ({points_balance} pts)",
+            key="cust_nav_rewards",
+            type="primary" if active_tab == "rewards" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.cust_active_tab = "rewards"
+            st.rerun()
+    with tcol4:
+        if st.button(
+            f"Violations & Status ({violation_count})",
+            key="cust_nav_violations",
+            type="primary" if active_tab == "violations" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.cust_active_tab = "violations"
+            st.rerun()
+
+    render_html("<div style='height: 1rem;'></div>")
+
+    if active_tab == "bookings":
         if not my_bookings:
             render_html("""
             <div class="eco-card" style="text-align: center; padding: 3rem 2rem;">
@@ -1018,10 +1270,13 @@ def render_customer_dashboard():
                 st.markdown("### Active & Upcoming Pickups")
                 for b in active_bookings:
                     status = b["status"]
+                    is_in_prog = status in db.ACTIVE_BOOKING_STATUSES
+                    is_done = status in db.COMPLETED_BOOKING_STATUSES
                     status_badge = {
                         "Open": ("#FFF3E0", "#E65100", "Open — Finding Nearby Collector"),
-                        "Accepted": ("#E1F5FE", "#0277BD", f"Accepted by {b['collector_name'] or 'Partner'}"),
-                        "Picked up": ("#EDE7F6", "#512DA8", "In Transit — Picked Up from Doorstep")
+                        "in_progress": ("#E1F5FE", "#0277BD", f"In Progress — Assigned to {b['collector_name'] or 'Partner'}"),
+                        "Accepted": ("#E1F5FE", "#0277BD", f"In Progress — Assigned to {b['collector_name'] or 'Partner'}"),
+                        "Picked up": ("#EDE7F6", "#512DA8", "In Progress — Doorstep Collection"),
                     }.get(status, ("#E8F5E9", "#2E7D32", status))
 
                     render_html(f"""
@@ -1043,23 +1298,18 @@ def render_customer_dashboard():
                         <!-- Progress Tracker -->
                         <div style="display: flex; align-items: center; gap: 8px; margin: 1.4rem 0 1rem 0; flex-wrap: wrap;">
                             <div class="timeline-step">
-                                <div class="timeline-dot {'done' if status in ('Open', 'Accepted', 'Picked up', 'Completed') else 'pending'}">1</div>
+                                <div class="timeline-dot done">1</div>
                                 <span style="font-size: 0.82rem; font-weight: 700; color: #16382B;">Requested</span>
                             </div>
-                            <div style="width: 30px; height: 2px; background: {'#2D6A4F' if status in ('Accepted', 'Picked up', 'Completed') else '#DCE7DE'};"></div>
+                            <div style="width: 30px; height: 2px; background: {'#2D6A4F' if (is_in_prog or is_done) else '#DCE7DE'};"></div>
                             <div class="timeline-step">
-                                <div class="timeline-dot {'done' if status in ('Accepted', 'Picked up', 'Completed') else ('active' if status == 'Open' else 'pending')}">2</div>
-                                <span style="font-size: 0.82rem; font-weight: 700; color: #16382B;">Collector Assigned</span>
+                                <div class="timeline-dot {'done' if is_done else ('active' if is_in_prog else 'pending')}">2</div>
+                                <span style="font-size: 0.82rem; font-weight: 700; color: #16382B;">In Progress</span>
                             </div>
-                            <div style="width: 30px; height: 2px; background: {'#2D6A4F' if status in ('Picked up', 'Completed') else '#DCE7DE'};"></div>
+                            <div style="width: 30px; height: 2px; background: {'#2D6A4F' if is_done else '#DCE7DE'};"></div>
                             <div class="timeline-step">
-                                <div class="timeline-dot {'done' if status in ('Picked up', 'Completed') else ('active' if status == 'Accepted' else 'pending')}">3</div>
-                                <span style="font-size: 0.82rem; font-weight: 700; color: #16382B;">Collected</span>
-                            </div>
-                            <div style="width: 30px; height: 2px; background: {'#2D6A4F' if status == 'Completed' else '#DCE7DE'};"></div>
-                            <div class="timeline-step">
-                                <div class="timeline-dot {'done' if status == 'Completed' else 'pending'}">4</div>
-                                <span style="font-size: 0.82rem; font-weight: 700; color: #849A8F;">Recycled</span>
+                                <div class="timeline-dot {'done' if is_done else 'pending'}">3</div>
+                                <span style="font-size: 0.82rem; font-weight: 700; color: {'#16382B' if is_done else '#849A8F'};">Completed</span>
                             </div>
                         </div>
 
@@ -1080,12 +1330,12 @@ def render_customer_dashboard():
                     render_html("<div style='height: 1.2rem;'></div>")
 
             # Completed & Past Bookings
-            past_bookings = [b for b in my_bookings if b["status"] in ("Completed", "Cancelled")]
+            past_bookings = [b for b in my_bookings if b["status"] in db.COMPLETED_BOOKING_STATUSES or b["status"] == "Cancelled"]
             if past_bookings:
                 render_html("<div style='height: 1.5rem;'></div>")
                 st.markdown("### Past Collection History")
                 for b in past_bookings:
-                    is_completed = b["status"] == "Completed"
+                    is_completed = b["status"] in db.COMPLETED_BOOKING_STATUSES
                     badge_color = ("#E8F5E9", "#2E7D32") if is_completed else ("#ECEFF1", "#546E7A")
 
                     render_html(f"""
@@ -1102,96 +1352,512 @@ def render_customer_dashboard():
                     </div>
                     """)
 
-    with cust_tab2:
-        render_html("""
-        <div style="margin-bottom: 1.2rem;">
-            <h3 style="color: #16382B; margin-bottom: 0.2rem;">Book Your Doorstep Collection</h3>
-            <p style="color: #52796F; font-size: 0.95rem;">Select your sorted waste category, preferred collection time, and address.</p>
-        </div>
-        """)
-
-        with st.form("customer_booking_form"):
-            st.markdown("#### 1. Select Waste Category")
-            waste_type = st.radio(
-                "Waste Category",
-                options=["Wet waste (Organic kitchen scraps & peels)", "Dry waste (Paper, clean cardboard, plastic & glass)", "Sanitary waste (Securely wrapped diapers & pads)"],
-                index=0,
-                label_visibility="collapsed"
+    elif active_tab == "schedule":
+        if is_suspended:
+            st.error(
+                f"Booking access is currently suspended until **{suspension_status.get('expires_at')}**. "
+                f"{suspension_status.get('reason') or ''}"
             )
-
-            # Extract clean title
-            waste_clean = "Wet waste" if "Wet" in waste_type else ("Dry waste" if "Dry" in waste_type else "Sanitary waste")
-
-            render_html("<div style='height: 0.8rem;'></div>")
-            col_b1, col_b2 = st.columns(2)
-
-            with col_b1:
-                st.markdown("#### 2. Select Date & Window")
-                min_p_date = date.today()
-                pickup_date_input = st.date_input("Pickup Date", min_value=min_p_date, value=min_p_date)
-                slot_choice = st.selectbox(
-                    "Available Time Window",
-                    options=[
-                        "8:00 AM – 10:00 AM (Morning Slot)",
-                        "10:00 AM – 12:00 PM (Midday Slot)",
-                        "12:00 PM – 2:00 PM (Early Afternoon)",
-                        "2:00 PM – 4:00 PM (Afternoon Slot)",
-                        "4:00 PM – 6:00 PM (Evening Slot)"
-                    ],
-                    index=0
-                )
-                quantity_choice = st.selectbox(
-                    "Estimated Volume",
-                    options=["1 small bag / bin (< 5 kg)", "2-3 medium bags (5-15 kg)", "Bulk / Large carton box (> 15 kg)"]
-                )
-
-            with col_b2:
-                st.markdown("#### 3. Pickup Address & Instructions")
-                address_input = st.text_area(
-                    "Complete Address",
-                    placeholder="Apartment/House No., Building Name, Street, Locality, City",
-                    help="Include landmark or floor details for easy access."
-                )
-                notes_input = st.text_input(
-                    "Optional Gate or Contact Instructions",
-                    placeholder="e.g. Leave by door, call on arrival, gate code 402"
-                )
-
-<<<<<<< HEAD
+        else:
             render_html("""
-            <div style="background: #F4F9F5; border: 1px solid #CDE2D4; border-radius: 14px; padding: 0.9rem 1.2rem; margin: 0.5rem 0 1.2rem 0; font-size: 0.88rem; line-height: 1.5; color: #1B4332;">
+            <div style="margin-bottom: 1.2rem;">
+                <h3 style="color: #16382B; margin-bottom: 0.2rem;">Book Your Doorstep Collection</h3>
+                <p style="color: #52796F; font-size: 0.95rem;">Select your sorted waste category, preferred collection time, and address.</p>
+            </div>
+            """)
+
+            form_nonce = st.session_state.booking_form_nonce
+            with st.form(f"customer_booking_form_{form_nonce}"):
+                st.markdown("#### 1. Select Waste Category")
+                waste_type = st.radio(
+                    "Waste Category",
+                    options=["Wet waste (Organic kitchen scraps & peels)", "Dry waste (Paper, clean cardboard, plastic & glass)", "Sanitary waste (Securely wrapped diapers & pads)"],
+                    index=0,
+                    key=f"bk_waste_{form_nonce}",
+                    label_visibility="collapsed"
+                )
+
+                # Extract clean title
+                waste_clean = "Wet waste" if "Wet" in waste_type else ("Dry waste" if "Dry" in waste_type else "Sanitary waste")
+
+                render_html("<div style='height: 0.8rem;'></div>")
+                col_b1, col_b2 = st.columns(2)
+
+                with col_b1:
+                    st.markdown("#### 2. Select Date & Window")
+                    min_p_date = date.today()
+                    pickup_date_input = st.date_input("Pickup Date", min_value=min_p_date, value=min_p_date, key=f"bk_date_{form_nonce}")
+                    slot_choice = st.selectbox(
+                        "Available Time Window",
+                        options=[
+                            "8:00 AM – 10:00 AM (Morning Slot)",
+                            "10:00 AM – 12:00 PM (Midday Slot)",
+                            "12:00 PM – 2:00 PM (Early Afternoon)",
+                            "2:00 PM – 4:00 PM (Afternoon Slot)",
+                            "4:00 PM – 6:00 PM (Evening Slot)"
+                        ],
+                        index=0,
+                        key=f"bk_slot_{form_nonce}"
+                    )
+                    quantity_choice = st.selectbox(
+                        "Estimated Volume",
+                        options=["1 small bag / bin (< 5 kg)", "2-3 medium bags (5-15 kg)", "Bulk / Large carton box (> 15 kg)"],
+                        index=0,
+                        key=f"bk_qty_{form_nonce}"
+                    )
+
+                with col_b2:
+                    st.markdown("#### 3. Pickup Address & Instructions")
+                    address_input = st.text_area(
+                        "Complete Address",
+                        placeholder="Apartment/House No., Building Name, Street, Locality, City",
+                        help="Include landmark or floor details for easy access.",
+                        key=f"bk_addr_{form_nonce}"
+                    )
+                    notes_input = st.text_input(
+                        "Optional Gate or Contact Instructions",
+                        placeholder="e.g. Leave by door, call on arrival, gate code 402",
+                        key=f"bk_notes_{form_nonce}"
+                    )
+
+                render_html("<div style='height: 1.2rem;'></div>")
+                book_submit = st.form_submit_button("Confirm & Schedule Pickup", type="primary", use_container_width=True)
+
+            render_html("""
+            <div style="background: #F4F9F5; border: 1px solid #CDE2D4; border-radius: 14px; padding: 1rem 1.2rem; margin: 1rem 0; font-size: 0.88rem; color: #1B4332; line-height: 1.5;">
                 <b>Free Neighborhood Pickup:</b> Our verified partner will arrive during your chosen slot. Please keep your waste segregated as selected.
             </div>
             """)
 
-=======
-            render_html("<div style='height: 1.2rem;'></div>")
->>>>>>> 80bdadf (mongodb)
-            book_submit = st.form_submit_button("Confirm & Schedule Pickup", type="primary", use_container_width=True)
+            if book_submit:
+                if not address_input.strip():
+                    st.error("Please enter your complete pickup address.")
+                elif pickup_date_input < date.today():
+                    st.error("Please select today or a future date for pickup.")
+                else:
+                    try:
+                        new_b_id = db.create_booking(
+                            customer_id=user["id"],
+                            waste_type=waste_clean,
+                            quantity=quantity_choice,
+                            pickup_date=pickup_date_input,
+                            pickup_slot=slot_choice.split(" (")[0],
+                            address=address_input,
+                            notes=notes_input
+                        )
+                        # Reset form fields cleanly and navigate straight to My Bookings & Live Tracking
+                        st.session_state.booking_form_nonce = form_nonce + 1
+                        st.session_state.cust_active_tab = "bookings"
+                        st.session_state.toast_msg = f"Booking #{new_b_id} successfully scheduled"
+                        st.rerun()
+                    except db.CustomerSuspendedError as exc:
+                        st.error(str(exc))
 
-        render_html("""
-        <div style="background: #F4F9F5; border: 1px solid #CDE2D4; border-radius: 14px; padding: 1rem 1.2rem; margin: 1rem 0; font-size: 0.88rem; color: #1B4332; line-height: 1.5;">
-            <b>Free Neighborhood Pickup:</b> Our verified partner will arrive during your chosen slot. Please keep your waste segregated as selected.
+    elif active_tab == "rewards":
+        st.markdown("### My Rewards & Eco Points")
+        progress_in_cycle = int(rewards["progress_in_cycle"])
+        remaining_for_bonus = int(rewards["remaining_for_bonus"])
+        milestone_target = int(rewards["milestone_target"])
+        reward_txs = rewards["transactions"]
+
+        rm1, rm2, rm3 = st.columns(3)
+        with rm1:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Current Points Balance</div>
+                <div class="metric-box-value" style="color: #2E7D32;">{points_balance} pts</div>
+                <div class="metric-box-sub">Earned from responsible pickups</div>
+            </div>
+            """)
+        with rm2:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Total Perfect Collections</div>
+                <div class="metric-box-value">{perfect_count}</div>
+                <div class="metric-box-sub">Cumulative verified clean pickups</div>
+            </div>
+            """)
+        with rm3:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Next +10 Bonus Progress</div>
+                <div class="metric-box-value" style="color: #1565C0;">{progress_in_cycle}/{milestone_target}</div>
+                <div class="metric-box-sub">{remaining_for_bonus} more perfect {'collection' if remaining_for_bonus == 1 else 'collections'} for +10 pts</div>
+            </div>
+            """)
+
+        render_html("<div style='height: 0.9rem;'></div>")
+        st.progress(progress_in_cycle / milestone_target if milestone_target else 0.0)
+        plural = "collection" if remaining_for_bonus == 1 else "collections"
+        render_html(f"""
+        <div style="background: #EAF7EE; border: 1px solid #C7E8D2; border-radius: 14px; padding: 0.95rem 1.25rem; margin: 0.5rem 0 1.2rem 0; color: #1B4332; font-size: 0.94rem;">
+            <b>Milestone Progress ({progress_in_cycle}/{milestone_target} perfect collections):</b>
+            {remaining_for_bonus} more perfect {plural} to earn <b>10 bonus points</b>!
+            <div style="font-size: 0.82rem; color: #4A6356; margin-top: 0.35rem;">
+                <b>How points work:</b> +5 pts per completed collection &nbsp;·&nbsp; +10 bonus pts every 3 perfect collections &nbsp;·&nbsp; -2 pts for a verified segregation violation (balance never goes below 0; perfect count never resets).
+            </div>
         </div>
         """)
 
-        if book_submit:
-            if not address_input.strip():
-                st.error("Please enter your complete pickup address.")
-            elif pickup_date_input < date.today():
-                st.error("Please select today or a future date for pickup.")
-            else:
-                new_b_id = db.create_booking(
-                    customer_id=user["id"],
-                    waste_type=waste_clean,
-                    quantity=quantity_choice,
-                    pickup_date=pickup_date_input,
-                    pickup_slot=slot_choice.split(" (")[0],
-                    address=address_input,
-                    notes=notes_input
-                )
-                st.session_state.toast_msg = f"Booking #{new_b_id} successfully scheduled"
+        st.markdown("#### Recent Points Activity")
+        if not reward_txs:
+            render_html("""
+            <div class="eco-card" style="text-align: center; padding: 2.2rem 1.8rem;">
+                <h4 style="color: #16382B; margin-top: 0;">No Points Activity Yet</h4>
+                <p style="color: #52796F; max-width: 460px; margin: 0 auto;">
+                    Complete your first segregated pickup to earn +5 points and start building toward your +10 perfect collection bonus.
+                </p>
+            </div>
+            """)
+        else:
+            for tx in reward_txs:
+                pts = int(tx.get("points", 0))
+                is_pos = pts >= 0
+                pts_label = f"+{pts} pts" if is_pos else f"{pts} pts"
+                badge_bg = "#E8F5E9" if is_pos else "#FFEBEE"
+                badge_fg = "#2E7D32" if is_pos else "#C62828"
+                border_col = "#2E7D32" if is_pos else "#C62828"
+                tx_pid = html.escape(str(tx.get("pickup_id", "")))
+                tx_reason = html.escape(str(tx.get("reason", "")))
+                tx_ts = html.escape(str(tx.get("timestamp", "")))
+                bal_after = int(tx.get("balance_after", 0))
+
+                render_html(f"""
+                <div class="eco-card" style="margin-bottom: 0.8rem; border-left: 5px solid {border_col}; padding: 1rem 1.3rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                        <div>
+                            <b style="color: #16382B; font-size: 0.98rem;">{tx_reason}</b>
+                            <div style="color: #6D8578; font-size: 0.82rem; margin-top: 2px;">
+                                Pickup #{tx_pid} &nbsp;·&nbsp; {tx_ts} &nbsp;·&nbsp; Balance after: {bal_after} pts
+                            </div>
+                        </div>
+                        <span style="background: {badge_bg}; color: {badge_fg}; padding: 0.3rem 0.8rem; border-radius: 999px; font-size: 0.82rem; font-weight: 800;">
+                            {pts_label}
+                        </span>
+                    </div>
+                </div>
+                """)
+
+    elif active_tab == "violations":
+        st.markdown("### Segregation Compliance & Suspension Status")
+        if is_suspended:
+            st.error(
+                f"**Status: Suspended (1 Hour)** — Active from `{suspension_status.get('started_at')}` "
+                f"until `{suspension_status.get('expires_at')}`. {suspension_status.get('reason') or ''}"
+            )
+        else:
+            st.success(
+                f"**Status: Active (In Good Standing)** — Confirmed distinct-pickup violations: "
+                f"**{violation_count} / {violation_threshold}**."
+            )
+
+        if not customer_violations:
+            render_html("""
+            <div class="eco-card" style="text-align: center; padding: 2.4rem 2rem; margin-top: 0.8rem;">
+                <h4 style="color: #16382B; margin-top: 0;">No Confirmed Segregation Violations</h4>
+                <p style="color: #52796F; max-width: 460px; margin: 0 auto;">
+                    Great work! Keep sorting Wet, Dry, and Sanitary waste cleanly at source to maintain an uninterrupted pickup record.
+                </p>
+            </div>
+            """)
+        else:
+            st.markdown("#### Confirmed Violation History (By Distinct Pickup)")
+            for v in sorted(customer_violations, key=lambda x: str(x.get("first_detected_at") or ""), reverse=True):
+                v_pid = html.escape(str(v.get("pickup_id", "")))
+                v_date = html.escape(str(v.get("first_detected_at") or v.get("updated_at") or "N/A"))
+                v_cat = html.escape(str(v.get("category", "mixed_waste")).replace("_", " ").title())
+                v_desc = html.escape(str(v.get("anomaly_description") or "Segregation anomaly confirmed during inspection."))
+                v_conf = int(round(float(v.get("confidence", 0.0)) * 100))
+                render_html(f"""
+                <div class="eco-card" style="margin-bottom: 0.9rem; border-left: 5px solid #C62828; padding: 1.1rem 1.35rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                        <span style="background: #FFEBEE; color: #C62828; padding: 0.25rem 0.75rem; border-radius: 999px; font-size: 0.76rem; font-weight: 800;">
+                            PICKUP #{v_pid} · {v_cat}
+                        </span>
+                        <span style="color: #6D8578; font-size: 0.82rem; font-weight: 600;">
+                            Date: {v_date} &nbsp;·&nbsp; Confidence: {v_conf}%
+                        </span>
+                    </div>
+                    <div style="margin-top: 0.55rem; color: #1F3A2C; font-size: 0.92rem; line-height: 1.5;">
+                        <b>Description:</b> {v_desc}
+                    </div>
+                </div>
+                """)
+
+# -----------------------------------------------------------------------------
+# Collector Image Input Helpers (Upload Image & Browser Webcam Capture)
+# -----------------------------------------------------------------------------
+MAX_INSPECTION_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+ALLOWED_INSPECTION_FORMATS = {"JPEG", "PNG", "WEBP"}
+
+
+def _validate_inspection_image(uploaded_file):
+    """
+    Validate an uploaded or camera-captured image file.
+    Checks non-empty payload, size limit, image integrity (via Pillow), and allowed formats.
+    Returns (is_valid: bool, result_or_error: dict | str).
+    """
+    if uploaded_file is None:
+        return False, "No image provided."
+
+    try:
+        raw_bytes = uploaded_file.getvalue()
+    except Exception:
+        return False, "Could not read the selected file. Please try again."
+
+    if not raw_bytes:
+        return False, "The selected image file is empty. Please choose a valid photograph."
+
+    if len(raw_bytes) > MAX_INSPECTION_IMAGE_BYTES:
+        size_mb = len(raw_bytes) / (1024 * 1024)
+        return False, f"Image is too large ({size_mb:.1f} MB). Please upload an image under 10 MB."
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img_format = (img.format or "").upper()
+            width, height = img.size
+            img.verify()
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False, "Invalid or corrupted image file. Please select a valid JPG, PNG, or WEBP photograph."
+
+    if img_format not in ALLOWED_INSPECTION_FORMATS:
+        return False, f"Unsupported image format '{img_format or 'unknown'}'. Allowed formats: JPG, PNG, WEBP."
+
+    if width <= 0 or height <= 0:
+        return False, "Invalid image dimensions. Please capture or upload another photo."
+
+    return True, {
+        "bytes": raw_bytes,
+        "filename": getattr(uploaded_file, "name", "waste_photo.jpg") or "waste_photo.jpg",
+        "format": img_format,
+        "width": width,
+        "height": height,
+        "size_kb": round(len(raw_bytes) / 1024, 1),
+    }
+
+
+def _render_ai_inspection_result_card(result):
+    """Render structured Gemini Vision inspection result using WasteDash eco-card styling."""
+    status = str(result.get("status", "uncertain")).lower()
+    conf_pct = int(round(float(result.get("confidence_score", 0.0)) * 100))
+    category_raw = str(result.get("violation_category", "uncertain")).replace("_", " ").title()
+    anomaly_desc = html.escape(str(result.get("anomaly_description", "None")))
+    explanation = html.escape(str(result.get("explanation", "")))
+    visible_items = result.get("visible_items") or []
+    items_str = ", ".join(html.escape(str(i)) for i in visible_items) if visible_items else "No specific waste items clearly identified"
+    model_used = html.escape(str(result.get("model") or "Gemini Vision"))
+    source_tag = "AI Vision" if result.get("source") == "gemini" else "Fallback / Manual Check"
+
+    status_styles = {
+        "confirmed": ("#FFEBEE", "#C62828", "#C62828", "VIOLATION CONFIRMED"),
+        "not_detected": ("#E8F5E9", "#2E7D32", "#2E7D32", "NO VIOLATION DETECTED"),
+        "uncertain": ("#FFF8E1", "#E65100", "#F57C00", "UNCERTAIN — MANUAL CHECK NEEDED"),
+    }
+    badge_bg, badge_fg, border_col, badge_label = status_styles.get(
+        status, ("#FFF8E1", "#E65100", "#F57C00", "UNCERTAIN")
+    )
+
+    violation_note = ""
+    if status == "confirmed":
+        v_count = result.get("customer_violation_count")
+        is_new = result.get("counted_as_new_violation")
+        if v_count is not None:
+            note_text = (
+                f"Logged as confirmed violation for this pickup (Customer distinct-pickup violations: {v_count})."
+                if is_new
+                else f"Additional photo preserved in history — this pickup is already counted once (Customer distinct-pickup violations: {v_count})."
+            )
+            if result.get("customer_suspended"):
+                exp = result.get("suspension_expires_at") or ""
+                note_text += f" Customer flagged & automatically suspended for 1 hour (until {exp})."
+            violation_note = f"<div style='margin-top: 0.45rem; font-size: 0.83rem; color: #B71C1C; font-weight: 600;'>{html.escape(note_text)}</div>"
+
+    render_html(f"""
+    <div class="eco-card" style="margin: 0.7rem 0; border-left: 5px solid {border_col}; padding: 1.2rem 1.4rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+            <span style="background: {badge_bg}; color: {badge_fg}; padding: 0.32rem 0.85rem; border-radius: 999px; font-size: 0.78rem; font-weight: 800;">
+                {badge_label}
+            </span>
+            <span style="background: #F4F9F5; color: #1B4332; padding: 0.28rem 0.75rem; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
+                Confidence: {conf_pct}% &nbsp;·&nbsp; {source_tag} ({model_used})
+            </span>
+        </div>
+        <div style="margin-top: 0.85rem; font-size: 0.9rem; line-height: 1.55; color: #1F3A2C;">
+            <div><b>Violation Category:</b> {html.escape(category_raw)}</div>
+            <div><b>Anomaly Description:</b> {anomaly_desc}</div>
+            <div><b>Visible Items:</b> {items_str}</div>
+            <div style="margin-top: 0.55rem; background: #F8FAF7; border-radius: 10px; padding: 0.65rem 0.9rem; color: #355245;">
+                <b>Explanation:</b> {explanation}
+            </div>
+            {violation_note}
+        </div>
+    </div>
+    """)
+
+
+def _render_collector_image_input(booking):
+    """
+    Render waste photo capture/upload UI + Gemini Vision inspection result
+    for an active Accepted pickup.
+    """
+    bid = booking["id"]
+    if "collector_inspection_photos" not in st.session_state:
+        st.session_state.collector_inspection_photos = {}
+    if "collector_inspection_results" not in st.session_state:
+        st.session_state.collector_inspection_results = {}
+    nonce_key = f"insp_nonce_{bid}"
+    if nonce_key not in st.session_state:
+        st.session_state[nonce_key] = 0
+    nonce = st.session_state[nonce_key]
+
+    submitted_photo = st.session_state.collector_inspection_photos.get(bid)
+    inspection_result = st.session_state.collector_inspection_results.get(bid)
+
+    render_html(f"""
+    <div style="background: #F4F9F5; border: 1px solid #CDE2D4; border-radius: 16px; padding: 1rem 1.25rem; margin: 0.6rem 0 0.8rem 0;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+            <div>
+                <span style="background: #EAF7EE; color: #1B4332; padding: 0.25rem 0.7rem; border-radius: 999px; font-size: 0.72rem; font-weight: 800;">
+                    AI WASTE INSPECTION · PICKUP #{bid}
+                </span>
+                <div style="color: #16382B; font-weight: 700; font-size: 1rem; margin-top: 0.45rem;">
+                    Attach Doorstep Waste Photograph for Gemini Vision Check
+                </div>
+                <div style="color: #52796F; font-size: 0.85rem; margin-top: 0.15rem;">
+                    Upload a photograph from your laptop or capture one live using your webcam.
+                </div>
+            </div>
+        </div>
+    </div>
+    """)
+
+    if submitted_photo is not None and inspection_result is not None:
+        source_label = "Webcam Capture" if submitted_photo["source"] == "camera" else "Uploaded Photo"
+        safe_name = html.escape(submitted_photo["filename"])
+
+        _render_ai_inspection_result_card(inspection_result)
+
+        prev_col, action_col = st.columns([1.2, 1], vertical_alignment="center")
+        with prev_col:
+            st.image(
+                submitted_photo["bytes"],
+                caption=f"{source_label}: {safe_name} ({submitted_photo['submitted_at']})",
+                use_container_width=True,
+            )
+        with action_col:
+            st.caption(
+                f"Inspected {submitted_photo['format']} ({submitted_photo['width']}×{submitted_photo['height']}px · "
+                f"{submitted_photo['size_kb']} KB). If the result is uncertain, capture a clearer photo."
+            )
+            if st.button(
+                "Retake / Replace Photo & Re-Inspect",
+                key=f"insp_replace_{bid}",
+                type="secondary",
+                use_container_width=True,
+            ):
+                st.session_state.collector_inspection_photos.pop(bid, None)
+                st.session_state.collector_inspection_results.pop(bid, None)
+                st.session_state[nonce_key] = nonce + 1
                 st.rerun()
+        return
+
+    mode = st.radio(
+        "Choose photo input method",
+        options=["Upload Image", "Use Camera"],
+        horizontal=True,
+        key=f"insp_mode_{bid}",
+        label_visibility="collapsed",
+    )
+
+    candidate_file = None
+    source_type = "upload"
+
+    if mode == "Upload Image":
+        source_type = "upload"
+        candidate_file = st.file_uploader(
+            "Select a waste photograph from your laptop (JPG, JPEG, PNG, WEBP — max 10 MB)",
+            type=["jpg", "jpeg", "png", "webp"],
+            accept_multiple_files=False,
+            key=f"insp_upload_{bid}_{nonce}",
+        )
+    else:
+        source_type = "camera"
+        render_html("""
+        <div style="background: #FFFFFF; border: 1px solid #DCE7DE; border-radius: 12px; padding: 0.7rem 1rem; margin-bottom: 0.6rem; font-size: 0.84rem; color: #355245; line-height: 1.45;">
+            <b>Webcam Tips (localhost):</b> Click <b>Allow</b> if your browser asks for camera permission.
+            If no camera is detected, the webcam is busy in another app, or permission is blocked,
+            enable Camera access in your browser's site settings or switch to <b>Upload Image</b> above.
+        </div>
+        """)
+        candidate_file = st.camera_input(
+            "Live Camera Preview — click 'Take Photo' to capture",
+            key=f"insp_camera_{bid}_{nonce}",
+        )
+
+    if candidate_file is not None:
+        is_valid, payload = _validate_inspection_image(candidate_file)
+        if not is_valid:
+            st.error(payload)
+            if st.button("Clear Invalid File", key=f"insp_clear_bad_{bid}_{nonce}", use_container_width=True):
+                st.session_state[nonce_key] = nonce + 1
+                st.rerun()
+            return
+
+        # Preview before submission + Retake / Submit controls
+        render_html("""
+        <div style="font-size: 0.86rem; font-weight: 700; color: #16382B; margin: 0.6rem 0 0.35rem 0;">
+            Preview Before Submission
+        </div>
+        """)
+        p_col1, p_col2 = st.columns([1.2, 1], vertical_alignment="center")
+        with p_col1:
+            st.image(
+                payload["bytes"],
+                caption=f"{payload['filename']} · {payload['format']} · {payload['width']}×{payload['height']}px · {payload['size_kb']} KB",
+                use_container_width=True,
+            )
+        with p_col2:
+            if st.button(
+                "Submit Photo for AI Inspection",
+                key=f"insp_submit_{bid}_{nonce}",
+                type="primary",
+                use_container_width=True,
+            ):
+                with st.spinner("Analyzing waste photograph with Gemini Vision..."):
+                    try:
+                        ai_result = inspection_service.inspect_booking_waste_image(
+                            collector_id=user["id"],
+                            booking_id=bid,
+                            image_bytes=payload["bytes"],
+                            filename=payload["filename"],
+                            image_source=source_type,
+                        )
+                        payload["source"] = source_type
+                        payload["submitted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        st.session_state.collector_inspection_photos[bid] = payload
+                        st.session_state.collector_inspection_results[bid] = ai_result
+                        st.session_state.toast_msg = f"AI Inspection complete for Pickup #{bid}: {ai_result['status'].replace('_', ' ').title()}"
+                        st.rerun()
+                    except inspection_service.InspectionDuplicateError as exc:
+                        st.warning(str(exc))
+                    except inspection_service.InspectionError as exc:
+                        st.error(str(exc))
+
+            retake_label = "Retake Photo" if source_type == "camera" else "Choose Another Image"
+            if st.button(
+                retake_label,
+                key=f"insp_retake_{bid}_{nonce}",
+                type="secondary",
+                use_container_width=True,
+            ):
+                st.session_state[nonce_key] = nonce + 1
+                st.rerun()
+
+
+@st.dialog("AI Waste Inspection Required")
+def _show_inspection_required_popup():
+    st.warning("Required: Upload or capture a waste photograph and submit it for AI inspection above to unlock 'Complete Pickup'.")
+
 
 # -----------------------------------------------------------------------------
 # PAGE 5: Collector Dashboard & Work Queue
@@ -1208,11 +1874,6 @@ def render_collector_dashboard():
 
     first_name = user["name"].split()[0]
     online = bool(user["online_status"]) if "online_status" in user.keys() else True
-
-    # Auto-release any stale Accepted bookings (5-min window expired)
-    released = db.release_expired_accepted_bookings()
-    if released > 0:
-        st.session_state.toast_msg = f"⏱️ {released} booking(s) auto-released back to Open (5-min window expired)."
 
     # Collector Header Banner
     render_html(f"""
@@ -1246,8 +1907,9 @@ def render_collector_dashboard():
     # Collector Stats & Earnings Summary
     open_requests = db.get_open_bookings() if new_online else []
     my_collections = db.get_collector_bookings(user["id"])
-    active_jobs = [b for b in my_collections if b["status"] in ("Accepted", "Picked up")]
-    completed_jobs = [b for b in my_collections if b["status"] == "Completed"]
+    collector_inspections = inspection_service.get_collector_inspection_history(user["id"])
+    active_jobs = [b for b in my_collections if b["status"] in db.ACTIVE_BOOKING_STATUSES]
+    completed_jobs = [b for b in my_collections if b["status"] in db.COMPLETED_BOOKING_STATUSES]
     estimated_earnings = len(completed_jobs) * 75  # Estimated projection (INR 75 avg per pickup)
 
     m1, m2, m3, m4 = st.columns(4)
@@ -1286,13 +1948,52 @@ def render_collector_dashboard():
 
     render_html("<div style='height: 1.5rem;'></div>")
 
-    tab_open, tab_active, tab_completed = st.tabs([
-        f"Open Requests ({len(open_requests)})",
-        f"In-Progress Jobs ({len(active_jobs)})",
-        f"Completed & Earnings Log ({len(completed_jobs)})"
-    ])
+    # Stateful 4-tab navigation so accepting a pickup immediately switches to "In-Progress Jobs"
+    if "coll_active_tab" not in st.session_state:
+        st.session_state.coll_active_tab = "open"
 
-    with tab_open:
+    coll_tab = st.session_state.coll_active_tab
+    ct1, ct2, ct3, ct4 = st.columns(4)
+    with ct1:
+        if st.button(
+            f"Open Requests ({len(open_requests)})",
+            key="coll_nav_open",
+            type="primary" if coll_tab == "open" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.coll_active_tab = "open"
+            st.rerun()
+    with ct2:
+        if st.button(
+            f"In-Progress Jobs ({len(active_jobs)})",
+            key="coll_nav_active",
+            type="primary" if coll_tab == "active" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.coll_active_tab = "active"
+            st.rerun()
+    with ct3:
+        if st.button(
+            f"Completed & Earnings ({len(completed_jobs)})",
+            key="coll_nav_completed",
+            type="primary" if coll_tab == "completed" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.coll_active_tab = "completed"
+            st.rerun()
+    with ct4:
+        if st.button(
+            f"AI Inspection History ({len(collector_inspections)})",
+            key="coll_nav_inspections",
+            type="primary" if coll_tab == "inspections" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.coll_active_tab = "inspections"
+            st.rerun()
+
+    render_html("<div style='height: 1rem;'></div>")
+
+    if coll_tab == "open":
         if not new_online:
             st.info("You are currently OFFLINE. Toggle 'Accepting New Collection Requests' to Online above to see available requests.")
         elif not open_requests:
@@ -1349,125 +2050,108 @@ def render_collector_dashboard():
 
                 render_html("<div style='height: 0.4rem;'></div>")
                 if has_active:
-                    # Greyed-out disabled indicator
-                    render_html(f"""
-                    <div style="background: #F5F5F5; border: 1px solid #E0E0E0; border-radius: 10px; padding: 0.75rem 1rem; text-align: center; color: #9E9E9E; font-size: 0.9rem; font-weight: 600;">
-                        🔒 Locked — Complete your active job first
-                    </div>
-                    """)
+                    st.button(
+                        f"Accept Pickup #{b['id']} (Complete active job first)",
+                        key=f"accept_job_disabled_{b['id']}",
+                        disabled=True,
+                        use_container_width=True,
+                    )
                 else:
-                    # Concurrency-safe Accept button
+                    # Concurrency-safe atomic Accept button (backend enforces 1 active job & single assignment)
                     if st.button(f"Accept Pickup #{b['id']}", key=f"accept_job_{b['id']}", type="primary", use_container_width=True):
                         if db.collector_has_active_job(user["id"]):
-                            st.error("You cannot accept more than one pickup at a time! Complete or reject your current job first.")
+                            st.error("You already have an active pickup in progress. Complete your current pickup before accepting another.")
                         else:
                             success = db.accept_booking(b["id"], user["id"])
                             if success:
-                                st.session_state.toast_msg = f"Job #{b['id']} accepted. You have 5 minutes to reach the doorstep or reject."
+                                st.session_state.coll_active_tab = "active"
+                                st.session_state.toast_msg = f"Pickup #{b['id']} accepted and moved to In-Progress Jobs."
                                 st.rerun()
                             else:
-                                st.error(f"Booking #{b['id']} was just accepted by another collector! Refreshing list...")
+                                st.error(f"Pickup #{b['id']} is no longer available (already claimed or you have an active job).")
                                 st.rerun()
                 render_html("<div style='height: 1.4rem;'></div>")
 
-    with tab_active:
+    elif coll_tab == "active":
         if not active_jobs:
             render_html("""
             <div class="eco-card" style="text-align: center; padding: 2.8rem 2rem;">
                 <h3 style="color: #16382B;">No Active Pickups in Progress</h3>
                 <p style="color: #52796F; max-width: 440px; margin: 0 auto;">
-                    Accept requests from the Open Requests tab to build your daily route.
+                    Accept a request from the Open Requests tab to start a doorstep collection.
                 </p>
             </div>
             """)
         else:
-            st.markdown("### Your Active Route & Next Actions")
+            st.markdown("### Your Active In-Progress Pickup")
             for b in active_jobs:
-                curr_status = b["status"]
-
-                # Compute 5-min countdown for Accepted jobs
-                time_warning_html = ""
-                if curr_status == "Accepted" and b.get("updated_at"):
-                    try:
-                        accepted_at = datetime.fromisoformat(b["updated_at"])
-                        elapsed_secs = (datetime.now() - accepted_at).total_seconds()
-                        remaining_secs = max(0, 300 - int(elapsed_secs))
-                        mins_left = remaining_secs // 60
-                        secs_left = remaining_secs % 60
-                        if remaining_secs <= 60:
-                            timer_color = "#C62828"
-                            timer_bg = "#FFEBEE"
-                            timer_border = "#EF9A9A"
-                            urgency = "⚠️ URGENT — Auto-releasing soon!"
-                        elif remaining_secs <= 180:
-                            timer_color = "#E65100"
-                            timer_bg = "#FFF3E0"
-                            timer_border = "#FFCC80"
-                            urgency = "⏱️ Hurry! Get to the pickup point."
-                        else:
-                            timer_color = "#2E7D32"
-                            timer_bg = "#E8F5E9"
-                            timer_border = "#A5D6A7"
-                            urgency = "✅ On time — head to the address."
-                        time_warning_html = f"""
-                        <div style="background: {timer_bg}; border: 1px solid {timer_border}; border-radius: 12px; padding: 0.75rem 1.1rem; margin-bottom: 0.8rem; font-size: 0.9rem; color: {timer_color}; font-weight: 700; display: flex; align-items: center; justify-content: space-between;">
-                            <span>{urgency}</span>
-                            <span style="font-size: 1.1rem; letter-spacing: 0.05em;">{mins_left}m {secs_left:02d}s left to mark Picked Up</span>
-                        </div>
-                        """
-                    except Exception:
-                        pass
                 render_html(f"""
-                <div class="eco-card" style="margin-bottom: 1rem; border-left: 6px solid {'#0277BD' if curr_status == 'Accepted' else '#7B1FA2'};">
-                    {time_warning_html}
+                <div class="eco-card" style="margin-bottom: 1rem; border-left: 6px solid #0277BD;">
                     <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px;">
                         <div>
-                            <span style="background: {'#E1F5FE' if curr_status == 'Accepted' else '#EDE7F6'}; color: {'#0277BD' if curr_status == 'Accepted' else '#7B1FA2'}; padding: 0.35rem 0.85rem; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
-                                {'ACCEPTED · READY FOR PICKUP' if curr_status == 'Accepted' else 'PICKED UP · IN TRANSIT TO RECYCLING'}
+                            <span style="background: #E1F5FE; color: #0277BD; padding: 0.35rem 0.85rem; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
+                                IN PROGRESS · ASSIGNED TO YOU
                             </span>
                             <h3 style="color: #16382B; margin: 0.6rem 0 0.2rem 0; font-size: 1.35rem;">
-                                Pickup #{b['id']} · {b['waste_type']}
+                                Pickup #{b['id']} · {html.escape(str(b['waste_type']))}
                             </h3>
                             <div style="color: #52796F; font-size: 0.92rem;">
-                                Date: {b['pickup_date']} &nbsp;|&nbsp; Slot: {b['pickup_slot']} &nbsp;|&nbsp; Volume: {b['quantity']}
+                                Date: {html.escape(str(b['pickup_date']))} &nbsp;|&nbsp; Slot: {html.escape(str(b['pickup_slot']))} &nbsp;|&nbsp; Volume: {html.escape(str(b['quantity']))}
                             </div>
                         </div>
                     </div>
 
                     <div style="background: #F8FAF7; border-radius: 12px; padding: 0.9rem 1.1rem; margin: 1rem 0; font-size: 0.9rem;">
-                        <div><b>Location:</b> {b['address']}</div>
-                        <div><b>Resident Contact:</b> {b['customer_name']} · Phone: <b>{b['customer_contact']}</b></div>
-                        {f"<div style='margin-top: 4px;'><b>Entry Note:</b> {b['notes']}</div>" if b['notes'] else ""}
+                        <div><b>Location:</b> {html.escape(str(b['address']))}</div>
+                        <div><b>Resident Contact:</b> {html.escape(str(b['customer_name']))} · Phone: <b>{html.escape(str(b['customer_contact']))}</b></div>
+                        {f"<div style='margin-top: 4px;'><b>Entry Note:</b> {html.escape(str(b['notes']))}</div>" if b.get('notes') else ""}
                     </div>
                 </div>
                 """)
 
                 render_html("<div style='height: 0.4rem;'></div>")
-                if curr_status == "Accepted":
-                    col_b1, col_b2 = st.columns([1.2, 1.0])
-                    with col_b1:
-                        if st.button(f"Mark as Picked Up #{b['id']}", key=f"mark_picked_{b['id']}", type="primary", use_container_width=True):
-                            db.update_booking_status(b["id"], "Picked up")
-                            st.session_state.toast_msg = f"Status updated: Pickup #{b['id']} collected from doorstep."
+                pickup_inspections = [ins for ins in collector_inspections if str(ins.get("pickup_id")) == str(b["id"])]
+
+                # Doorstep AI waste inspection (uploading/capturing/analyzing NEVER completes the pickup)
+                _render_collector_image_input(b)
+                if pickup_inspections and not st.session_state.get("collector_inspection_results", {}).get(b["id"]):
+                    prev = pickup_inspections[0]
+                    prev_ref = prev.get("image_meta", {}).get("filename") or prev.get("image_reference") or "previous photo"
+                    prev_ts = prev.get("timestamp") or prev.get("created_at") or ""
+                    with st.expander(f"Previously Saved AI Inspection ({prev_ref} · {prev_ts})", expanded=False):
+                        _render_ai_inspection_result_card(prev)
+
+                render_html("<div style='height: 0.8rem;'></div>")
+
+                # Separate, explicit Complete Pickup action (opens popup if AI waste inspection not yet submitted)
+                has_inspection = bool(pickup_inspections) or (
+                    st.session_state.get("collector_inspection_results", {}).get(b["id"]) is not None
+                )
+                if st.button(
+                    f"Complete Pickup #{b['id']}",
+                    key=f"complete_pickup_{b['id']}",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    if not has_inspection:
+                        _show_inspection_required_popup()
+                    else:
+                        completed_ok = db.complete_booking(b["id"], user["id"])
+                        if completed_ok:
+                            st.session_state.get("collector_inspection_photos", {}).pop(b["id"], None)
+                            st.session_state.get("collector_inspection_results", {}).pop(b["id"], None)
+                            st.session_state.toast_msg = f"Pickup #{b['id']} completed and logged."
                             st.rerun()
-                    with col_b2:
-                        if st.button(f"Reject Pickup #{b['id']}", key=f"reject_job_{b['id']}", use_container_width=True):
-                            db.reject_booking(b["id"], user["id"])
-                            st.session_state.toast_msg = f"Pickup #{b['id']} rejected and returned to open requests."
-                            st.rerun()
-                    st.caption("⏱️ You can reject this pickup within 5 mins if unavailable. If untouched for 5 mins, it auto-releases back to the pool.")
-                elif curr_status == "Picked up":
-                    col_act1, col_act2 = st.columns([1.4, 1], vertical_alignment="center")
-                    with col_act1:
-                        if st.button(f"Mark as Completed & Handed Over #{b['id']}", key=f"mark_comp_{b['id']}", type="primary", use_container_width=True):
-                            db.update_booking_status(b["id"], "Completed")
-                            st.session_state.toast_msg = f"Collection #{b['id']} completed and credited to your log."
-                            st.rerun()
-                    with col_act2:
-                        st.caption("Coordinate with resident via phone if gate is locked or bins are inside.")
+                        else:
+                            _show_inspection_required_popup()
+
+                if has_inspection:
+                    st.caption("AI inspection recorded. Click 'Complete Pickup' when you have finished doorstep collection.")
+                else:
+                    st.caption("Required: Upload or capture a waste photograph and submit it for AI inspection above to unlock 'Complete Pickup'.")
                 render_html("<div style='height: 1.4rem;'></div>")
 
-    with tab_completed:
+    elif coll_tab == "completed":
         if not completed_jobs:
             render_html("""
             <div class="eco-card" style="text-align: center; padding: 2.8rem 2rem;">
@@ -1498,22 +2182,32 @@ def render_collector_dashboard():
                 </div>
                 """)
 
+    elif coll_tab == "inspections":
+        if not collector_inspections:
+            render_html("""
+            <div class="eco-card" style="text-align: center; padding: 2.8rem 2rem;">
+                <h3 style="color: #16382B;">No AI Waste Inspections Yet</h3>
+                <p style="color: #52796F; max-width: 460px; margin: 0 auto;">
+                    Upload or capture doorstep waste photos from your In-Progress Jobs tab to inspect segregation with Gemini Vision. All results are preserved here.
+                </p>
+            </div>
+            """)
+        else:
+            st.markdown(f"### AI Waste Inspection History ({len(collector_inspections)})")
+            st.caption("All photographs submitted for Gemini Vision verification are preserved below.")
+            for ins in collector_inspections:
+                pid_str = html.escape(str(ins.get("pickup_id", "")))
+                ts_str = html.escape(str(ins.get("timestamp") or ins.get("created_at") or ""))
+                exp_cat = html.escape(str(ins.get("expected_waste_type") or "N/A"))
+                img_ref = html.escape(str(ins.get("image_reference") or ""))
+                st.markdown(f"**Pickup #{pid_str}** · Booked: {exp_cat} · `{ts_str}` · `{img_ref}`")
+                _render_ai_inspection_result_card(ins)
+
 # -----------------------------------------------------------------------------
 # Main Router
 # -----------------------------------------------------------------------------
 page = st.session_state.get("current_page", "Landing")
 
-<<<<<<< HEAD
-# Roles are fixed: logged-in users only ever see their own dashboard (or the tutorial).
-if user is not None and page != "Tutorial":
-    page = home_page_for(user)
-    st.session_state.current_page = page
-
-if page == "Landing":
-    render_landing_page()
-elif page == "Auth":
-    render_auth_page()
-=======
 if user is not None:
     is_coll = is_collector_user(user)
     quiz_passed = is_quiz_passed(user)
@@ -1553,7 +2247,6 @@ elif page == "Auth":
             render_customer_dashboard()
     else:
         render_auth_page()
->>>>>>> 80bdadf (mongodb)
 elif page == "Tutorial":
     render_tutorial_page()
 elif page == "CustomerDashboard":

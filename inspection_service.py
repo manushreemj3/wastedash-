@@ -1,0 +1,364 @@
+"""
+Backend Waste Inspection Service & HTTP API Endpoint (Starlette/ASGI).
+
+Responsibilities:
+- Enforce collector authentication and pickup/booking ownership
+- Prevent duplicate photograph submissions (SHA-256 hash check per pickup & collector)
+- Call `gemini_vision_service.inspect_waste_image`
+- Persist full inspection history in MongoDB (`waste_inspections`)
+- Track customer confirmed violations strictly by distinct `pickup_id` in
+  `customer_violations` (and sync summary onto `users`) — never double-counting
+  multiple photographs from the same pickup, and never counting `not_detected`
+  or `uncertain` results.
+- Expose HTTP multipart endpoint (`POST /api/waste-inspection`).
+
+Note: Does NOT implement customer suspension.
+"""
+
+from datetime import datetime
+import hashlib
+import uuid
+from typing import Any, Dict, List, Optional
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+import db
+import gemini_vision_service
+
+
+class InspectionError(Exception):
+    """Base error for waste inspection operations."""
+
+
+class InspectionAuthorizationError(InspectionError):
+    """Raised when caller is not an authenticated collector or not assigned to the pickup."""
+
+
+class InspectionValidationError(InspectionError):
+    """Raised when pickup or image input is invalid."""
+
+
+class InspectionDuplicateError(InspectionError):
+    """Raised when the exact same photograph is submitted more than once for a pickup."""
+
+
+def _require_collector(collector_id: Any) -> Dict[str, Any]:
+    if collector_id is None:
+        raise InspectionAuthorizationError("Authentication required for waste inspection.")
+    user = db.get_user_by_id(collector_id)
+    if not user:
+        raise InspectionAuthorizationError("Authenticated user not found.")
+    if user.get("role") != "collector":
+        raise InspectionAuthorizationError("Only collector accounts can perform doorstep waste inspection.")
+    return user
+
+
+def _serialize_inspection(
+    doc: Dict[str, Any],
+    counted_as_new_violation: Optional[bool] = None,
+    customer_violation_count: Optional[int] = None,
+    suspension: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    ai_result = doc.get("ai_result") or doc.get("status", "uncertain")
+    category = doc.get("category") or doc.get("violation_category", "uncertain")
+    confidence = float(doc.get("confidence") if doc.get("confidence") is not None else doc.get("confidence_score", 0.0))
+    pickup_id = doc.get("pickup_id") if doc.get("pickup_id") is not None else doc.get("booking_id")
+    ts = doc.get("timestamp") or doc.get("created_at")
+
+    out = {
+        "inspection_id": doc.get("inspection_id"),
+        "customer_id": doc.get("customer_id"),
+        "collector_id": doc.get("collector_id"),
+        "pickup_id": pickup_id,
+        "booking_id": pickup_id,
+        "expected_waste_type": doc.get("expected_waste_type"),
+        "image_reference": doc.get("image_reference", ""),
+        "ai_result": ai_result,
+        "status": ai_result,
+        "visible_items": list(doc.get("visible_items") or []),
+        "anomaly_description": doc.get("anomaly_description", ""),
+        "category": category,
+        "violation_category": category,
+        "confidence": confidence,
+        "confidence_score": confidence,
+        "explanation": doc.get("explanation", ""),
+        "model": doc.get("model"),
+        "source": doc.get("source", "gemini"),
+        "error_code": doc.get("error_code"),
+        "image_source": doc.get("image_source", "upload"),
+        "image_meta": dict(doc.get("image_meta") or {}),
+        "timestamp": ts,
+        "created_at": ts,
+    }
+    if counted_as_new_violation is not None:
+        out["counted_as_new_violation"] = bool(counted_as_new_violation)
+    if customer_violation_count is not None:
+        out["customer_violation_count"] = int(customer_violation_count)
+    if suspension is not None:
+        out["customer_suspended"] = bool(suspension.get("is_suspended", False))
+        out["suspension_expires_at"] = suspension.get("expires_at")
+    return out
+
+
+def inspect_booking_waste_image(
+    collector_id: Any,
+    booking_id: Any,
+    image_bytes: bytes,
+    filename: str = "waste_photo.jpg",
+    image_source: str = "upload",
+) -> Dict[str, Any]:
+    """
+    Validate collector ownership for an Accepted/Picked up pickup, prevent duplicate
+    photo submission, run Gemini Vision inspection, preserve full history in
+    `waste_inspections`, and record distinct-pickup confirmed violations in
+    `customer_violations` (without customer suspension).
+    """
+    _require_collector(collector_id)
+
+    booking = db.get_booking_by_id(booking_id)
+    if not booking:
+        raise InspectionValidationError("Pickup booking not found.")
+
+    if str(booking.get("collector_id")) != str(collector_id):
+        raise InspectionAuthorizationError("You are not the assigned collector for this pickup.")
+
+    if booking.get("status") not in db.ACTIVE_BOOKING_STATUSES:
+        raise InspectionValidationError("Waste inspection is only allowed on active (in_progress) pickups.")
+
+    if not image_bytes or not isinstance(image_bytes, (bytes, bytearray)):
+        raise InspectionValidationError("Image data is required for inspection.")
+
+    pickup_id = booking["id"]
+    customer_id = booking.get("customer_id")
+    safe_filename = (filename or "waste_photo.jpg").strip()
+    image_hash = hashlib.sha256(bytes(image_bytes)).hexdigest()
+    image_reference = f"{image_source}:{safe_filename}#sha256:{image_hash[:16]}"
+
+    # Prevent duplicate submission of the exact same photograph for the same pickup.
+    # Exception: if the previous attempt failed due to a transient Gemini API/rate-limit error,
+    # remove the failed fallback row so the collector can cleanly retry the same photo.
+    duplicate = db.find_duplicate_waste_inspection(pickup_id, collector_id, image_hash)
+    if duplicate is not None:
+        is_transient_failure = (
+            duplicate.get("source") == "fallback"
+            and duplicate.get("error_code") in ("api_error", "rate_limited")
+        )
+        if is_transient_failure:
+            db.delete_waste_inspection_by_id(duplicate.get("inspection_id"))
+        else:
+            raise InspectionDuplicateError(
+                "This exact photograph has already been submitted for this pickup. "
+                "Upload or capture a different angle if another inspection is needed."
+            )
+
+    expected_waste_type = booking.get("waste_type")
+    ai_result = gemini_vision_service.inspect_waste_image(
+        image_bytes=bytes(image_bytes),
+        expected_waste_type=expected_waste_type,
+    )
+
+    now_str = datetime.now().isoformat(timespec="seconds")
+    inspection_id = str(uuid.uuid4())
+    status_val = ai_result["status"]
+    category_val = ai_result["violation_category"]
+    confidence_val = float(ai_result["confidence_score"])
+
+    record = {
+        "inspection_id": inspection_id,
+        "customer_id": customer_id,
+        "collector_id": collector_id,
+        "pickup_id": pickup_id,
+        "booking_id": pickup_id,
+        "expected_waste_type": expected_waste_type,
+        "image_reference": image_reference,
+        "image_hash": image_hash,
+        "ai_result": status_val,
+        "status": status_val,
+        "visible_items": ai_result.get("visible_items", []),
+        "anomaly_description": ai_result["anomaly_description"],
+        "category": category_val,
+        "violation_category": category_val,
+        "confidence": confidence_val,
+        "confidence_score": confidence_val,
+        "explanation": ai_result["explanation"],
+        "model": ai_result.get("model"),
+        "source": ai_result.get("source", "gemini"),
+        "error_code": ai_result.get("error_code"),
+        "image_source": image_source,
+        "image_meta": {
+            **dict(ai_result.get("image_meta") or {}),
+            "filename": safe_filename,
+        },
+        "timestamp": now_str,
+        "created_at": now_str,
+    }
+
+    try:
+        saved = db.create_waste_inspection(record)
+    except Exception as exc:
+        if "duplicate key" in str(exc).lower() or "e11000" in str(exc).lower():
+            raise InspectionDuplicateError("This exact photograph has already been submitted for this pickup.") from exc
+        saved = record
+
+    # Anomaly tracking: ONLY confirmed anomalies count, keyed by distinct pickup_id
+    counted_as_new_violation = False
+    customer_violation_count = 0
+    suspension_info: Optional[Dict[str, Any]] = None
+    if status_val == "confirmed" and customer_id is not None:
+        v_res = db.record_confirmed_pickup_violation(
+            customer_id=customer_id,
+            pickup_id=pickup_id,
+            inspection_id=inspection_id,
+            category=category_val,
+            anomaly_description=ai_result["anomaly_description"],
+            confidence=confidence_val,
+            timestamp=now_str,
+        )
+        counted_as_new_violation = bool(v_res["is_new_pickup_violation"])
+        customer_violation_count = int(v_res["violation_count"])
+        suspension_info = v_res.get("suspension")
+    elif customer_id is not None:
+        summary = db.get_customer_violation_summary(customer_id)
+        customer_violation_count = int(summary["violation_count"])
+        suspension_info = db.get_customer_suspension_status(customer_id)
+
+    return _serialize_inspection(
+        saved,
+        counted_as_new_violation=counted_as_new_violation,
+        customer_violation_count=customer_violation_count,
+        suspension=suspension_info,
+    )
+
+
+def get_latest_booking_inspection(booking_id: Any, user_id: Any) -> Optional[Dict[str, Any]]:
+    """Return latest inspection for a pickup if caller is its collector or customer."""
+    if user_id is None or booking_id is None:
+        return None
+    booking = db.get_booking_by_id(booking_id)
+    if not booking:
+        return None
+    if str(booking.get("collector_id")) != str(user_id) and str(booking.get("customer_id")) != str(user_id):
+        return None
+    doc = db.get_latest_waste_inspection(booking_id)
+    return _serialize_inspection(doc) if doc else None
+
+
+def get_pickup_inspection_history(pickup_id: Any, user_id: Any) -> List[Dict[str, Any]]:
+    """Return full inspection history for a pickup if caller is its collector or customer."""
+    if user_id is None or pickup_id is None:
+        return []
+    booking = db.get_booking_by_id(pickup_id)
+    if not booking:
+        return []
+    if str(booking.get("collector_id")) != str(user_id) and str(booking.get("customer_id")) != str(user_id):
+        return []
+    docs = db.get_waste_inspections_for_pickup(pickup_id)
+    return [_serialize_inspection(d) for d in docs]
+
+
+def get_customer_violation_summary(customer_id: Any) -> Dict[str, Any]:
+    """Return distinct-pickup confirmed violation count and records for a customer."""
+    return db.get_customer_violation_summary(customer_id)
+
+
+def get_collector_inspection_history(collector_id: Any) -> List[Dict[str, Any]]:
+    """Return all AI waste inspections performed by an authenticated collector."""
+    _require_collector(collector_id)
+    docs = db.get_waste_inspections_for_collector(collector_id)
+    return [_serialize_inspection(d) for d in docs]
+
+
+def get_customer_compliance_overview(customer_id: Any) -> Dict[str, Any]:
+    """
+    Return a customer's complete segregation compliance overview:
+    distinct-pickup confirmed violations, dates, descriptions, and live suspension status.
+    """
+    if customer_id is None:
+        raise InspectionAuthorizationError("Authentication required.")
+    user = db.get_user_by_id(customer_id)
+    if not user or user.get("role") != "customer":
+        raise InspectionAuthorizationError("Customer account required.")
+
+    summary = db.get_customer_violation_summary(customer_id)
+    suspension = db.get_customer_suspension_status(customer_id)
+    return {
+        "customer_id": customer_id,
+        "violation_count": summary["violation_count"],
+        "violation_threshold": db.SUSPENSION_VIOLATION_THRESHOLD,
+        "violated_pickup_ids": summary["violated_pickup_ids"],
+        "violations": summary["violations"],
+        "suspension": suspension,
+    }
+
+
+# -----------------------------------------------------------------------------
+# HTTP API Endpoint: POST /api/waste-inspection (multipart/form-data)
+# -----------------------------------------------------------------------------
+async def waste_inspection_endpoint(request: Request) -> JSONResponse:
+    """
+    Accepts multipart/form-data with:
+      - image: uploaded file (required)
+      - collector_id: authenticated collector user ID (required)
+      - booking_id / pickup_id: optional pickup ID (when provided, enforces assignment ownership & persists to MongoDB)
+      - expected_waste_type: optional string (Wet waste / Dry waste / Sanitary waste)
+      - image_source: optional ('upload' | 'camera')
+    """
+    try:
+        form = await request.form()
+    except Exception:
+        return JSONResponse({"error": "Invalid multipart form data."}, status_code=400)
+
+    uploaded = form.get("image")
+    if uploaded is None or not hasattr(uploaded, "read"):
+        return JSONResponse({"error": "Missing required 'image' file upload."}, status_code=400)
+
+    collector_id = form.get("collector_id")
+    try:
+        _require_collector(collector_id)
+    except InspectionAuthorizationError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
+
+    image_bytes = await uploaded.read()
+    filename = getattr(uploaded, "filename", "waste_photo.jpg") or "waste_photo.jpg"
+    pickup_id = form.get("pickup_id") or form.get("booking_id")
+    expected_waste_type = form.get("expected_waste_type")
+    image_source = str(form.get("image_source") or "upload")
+
+    if pickup_id is not None:
+        try:
+            result = inspect_booking_waste_image(
+                collector_id=collector_id,
+                booking_id=pickup_id,
+                image_bytes=image_bytes,
+                filename=filename,
+                image_source=image_source,
+            )
+            return JSONResponse(result, status_code=200)
+        except InspectionAuthorizationError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except InspectionDuplicateError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except InspectionValidationError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    # Standalone collector inspection mode (validates image & runs Gemini Vision)
+    result = gemini_vision_service.inspect_waste_image(
+        image_bytes=image_bytes,
+        expected_waste_type=str(expected_waste_type) if expected_waste_type else None,
+    )
+    return JSONResponse(result, status_code=200)
+
+
+async def health_endpoint(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok", "service": "wastedash-waste-inspection"}, status_code=200)
+
+
+api_app = Starlette(
+    routes=[
+        Route("/api/health", health_endpoint, methods=["GET"]),
+        Route("/api/waste-inspection", waste_inspection_endpoint, methods=["POST"]),
+    ]
+)

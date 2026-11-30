@@ -3,8 +3,4 @@
 __pycache__/
 *.pyc
 *.db
-<<<<<<< HEAD
 .streamlit/secrets.toml
-=======
-.streamlit/secrets.toml
->>>>>>> 80bdadf (mongodb)

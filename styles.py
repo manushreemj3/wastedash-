@@ -35,6 +35,19 @@ header[data-testid="stHeader"] {
 .stDeployButton {display: none;}
 [data-testid="stDecoration"] {display: none;}
 
+/* Disable Streamlit stale-element fade-out / dimming during reruns and navigation */
+[data-stale="true"],
+[data-stale="true"] *,
+.element-container,
+.stElementContainer,
+div[data-testid="stVerticalBlock"],
+div[data-testid="stHorizontalBlock"],
+div[data-testid="stAppViewContainer"] {
+    opacity: 1 !important;
+    transition: none !important;
+    animation: none !important;
+}
+
 /* Main container spacing */
 .block-container {
     padding-top: 1.8rem !important;
