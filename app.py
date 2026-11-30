@@ -8,6 +8,7 @@ import styles
 import db
 import quiz_service
 import inspection_service
+import gps_ui
 
 # -----------------------------------------------------------------------------
 # App Configuration & Theme Initialization
@@ -105,6 +106,7 @@ def logout():
     st.session_state.current_page = "Landing"
     st.session_state.quiz_completed = False
     _clear_quiz_ui_state()
+    gps_ui.clear_gps_session_state()
     st.session_state.pop("collector_inspection_photos", None)
     st.session_state.pop("collector_inspection_results", None)
     st.session_state.pop("cust_active_tab", None)
@@ -1321,6 +1323,14 @@ def render_customer_dashboard():
                     </div>
                     """)
 
+                    if is_in_prog:
+                        with st.expander(f"Live Collector GPS Map · Pickup #{b['id']}", expanded=True):
+                            gps_ui.render_customer_live_map(
+                                pickup_id=b["id"],
+                                user=user,
+                                collector_name=b.get("collector_name") or "Collector Partner",
+                            )
+
                     if status == "Open":
                         render_html("<div style='height: 0.4rem;'></div>")
                         if st.button(f"Cancel Request #{b['id']}", key=f"cancel_btn_{b['id']}", type="secondary", use_container_width=True):
@@ -2110,6 +2120,9 @@ def render_collector_dashboard():
                 """)
 
                 render_html("<div style='height: 0.4rem;'></div>")
+                # Live GPS sharing (10s browser Geolocation -> FastAPI; never completes pickup)
+                gps_ui.render_collector_gps_broadcaster(pickup_id=b["id"], user=user, booking=b)
+                render_html("<div style='height: 0.5rem;'></div>")
                 pickup_inspections = [ins for ins in collector_inspections if str(ins.get("pickup_id")) == str(b["id"])]
 
                 # Doorstep AI waste inspection (uploading/capturing/analyzing NEVER completes the pickup)
@@ -2206,6 +2219,7 @@ def render_collector_dashboard():
 # -----------------------------------------------------------------------------
 # Main Router
 # -----------------------------------------------------------------------------
+gps_ui.flush_browser_cleanup()
 page = st.session_state.get("current_page", "Landing")
 
 if user is not None:
