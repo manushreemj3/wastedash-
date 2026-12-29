@@ -12,30 +12,113 @@ Minimal Streamlit UI components for Live Collector GPS Tracking.
     every render.
   - Injects refreshed tokens into the live browser components via same-origin
     `sessionStorage` + a `window.parent` CustomEvent from an isolated `@st.fragment`,
-    so the main GPS broadcaster / Leaflet map iframe never remounts and never creates
-    duplicate intervals or geolocation watchers.
+    so token refreshes do not remount the main GPS broadcaster / Leaflet map iframe
+    or create duplicate intervals or geolocation watchers.
 """
 
 import json
 import os
+import sys
 import time
+import socket
+import subprocess
+import threading
+from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
+
+# Ensure backend is on sys.path for direct imports like api
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_BACKEND_DIR = _ROOT_DIR / "backend"
+for _p in (str(_ROOT_DIR), str(_BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from dotenv import load_dotenv
 import streamlit as st
 import streamlit.components.v1 as components
 
-from api import auth as gps_api_auth
+from backend.api import auth as gps_api_auth
 
 load_dotenv()
 
 DEFAULT_GPS_API_BASE_URL = "http://127.0.0.1:8001"
 SESSION_TOKEN_REFRESH_SECONDS = 10 * 60  # Target UI token rotation window (10 minutes)
 GPS_INTERVAL_MS = 10_000  # 10-second collector updates & 10-second customer polling
+CUSTOMER_MAP_COMPACT_HEIGHT = 130
+CUSTOMER_MAP_EXPANDED_HEIGHT = 450
 
 _ACTIVE_PICKUP_STATUSES = {"in_progress", "in progress"}
 _COLLECTOR_ROLES = {"collector", "partner"}
 _STORAGE_PREFIX = "wastedash_gps_"
+_GPS_API_START_LOCK = threading.Lock()
+_GPS_API_START_ATTEMPT_TS = 0.0
+
+
+def _is_loopback_gps_url(url: str) -> bool:
+    """Only manage the bundled API when the configured URL is local."""
+    try:
+        return (urlparse(url).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+    except ValueError:
+        return False
+
+
+def _is_port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_local_gps_api() -> None:
+    """Start the bundled FastAPI service once when a local GPS URL is selected.
+
+    Streamlit previously assumed that a second terminal had started uvicorn.  That
+    left the GPS controls permanently offline in the normal one-command launch.
+    The browser still talks to FastAPI directly; this only removes that manual
+    startup requirement.  Remote ``GPS_API_BASE_URL`` values are never managed.
+    """
+    global _GPS_API_START_ATTEMPT_TS
+
+    api_base_url = get_gps_api_base_url()
+    parsed = urlparse(api_base_url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not _is_loopback_gps_url(api_base_url) or _is_port_open(host, port):
+        return
+
+    # A rerun can occur several times while uvicorn is importing the app.  One
+    # launch attempt is enough; its listener is normally ready in under a second.
+    with _GPS_API_START_LOCK:
+        if _is_port_open(host, port) or time.monotonic() - _GPS_API_START_ATTEMPT_TS < 5:
+            return
+        _GPS_API_START_ATTEMPT_TS = time.monotonic()
+        command = [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "api.main:app",
+            "--app-dir",
+            str(_BACKEND_DIR),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.Popen(
+                command,
+                cwd=str(_ROOT_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        except (OSError, subprocess.SubprocessError):
+            # The embedded UI reports a useful retry state if uvicorn is missing
+            # or a local policy prevents process creation.
+            pass
 
 
 def get_gps_api_base_url() -> str:
@@ -97,7 +180,7 @@ def get_user_gps_token(user: Optional[Dict[str, Any]], force_refresh: bool = Fal
     ):
         try:
             payload = gps_api_auth.decode_access_token(cached_token, max_age=max_cached_age)
-            if int(payload.get("sub", -1)) == uid and str(payload.get("role", "")) == role:
+            if int(payload.get("uid", -1)) == uid and str(payload.get("role", "")) == role:
                 return cached_token
         except Exception:
             # Cached token expired, near-expiry, or signed with an older secret -> remint below
@@ -134,7 +217,7 @@ def flush_browser_cleanup() -> None:
 
 
 def _emit_clear_browser_keys(keys: Optional[list] = None, prefix: Optional[str] = None) -> None:
-    payload = json.dumps({"keys": keys or [], "prefix": prefix or ""})
+    payload = _script_json({"keys": keys or [], "prefix": prefix or ""})
     components.html(
         f"""
         <!DOCTYPE html>
@@ -175,12 +258,25 @@ def _emit_clear_browser_keys(keys: Optional[list] = None, prefix: Optional[str] 
     )
 
 
+def _script_json(value: Any) -> str:
+    """Serialize JSON safely for inclusion as JavaScript inside an HTML script element."""
+    return json.dumps(value).replace("<", "\\u003c")
+
+
 def _token_storage_key(role_scope: str, pickup_id: int) -> str:
     return f"{_STORAGE_PREFIX}token_{role_scope}_{int(pickup_id)}"
 
 
 def _sharing_storage_key(pickup_id: int) -> str:
     return f"{_STORAGE_PREFIX}sharing_{int(pickup_id)}"
+
+
+def _token_refresh_signal_key(role_scope: str, pickup_id: int) -> str:
+    return f"gps_token_refresh_signal_{role_scope}_{int(pickup_id)}"
+
+
+def _last_location_storage_key(user_id: int, pickup_id: int) -> str:
+    return f"{_STORAGE_PREFIX}last_location_{int(user_id)}_{int(pickup_id)}"
 
 
 def _is_pickup_active_for_collector(user: Optional[Dict[str, Any]], booking: Optional[Dict[str, Any]]) -> bool:
@@ -209,7 +305,7 @@ def _inject_token_into_browser(token_key: str, token: str, user_id: int, role: s
     and notify the already-mounted GPS iframe via a CustomEvent on `window.parent` without
     remounting the main component.
     """
-    sync_payload = json.dumps(
+    sync_payload = _script_json(
         {
             "key": token_key,
             "token": token,
@@ -264,22 +360,13 @@ _FRAGMENT_REFRESH_SECONDS = get_token_refresh_interval_seconds()
 @st.fragment(run_every=_FRAGMENT_REFRESH_SECONDS)
 def _render_gps_token_sync_fragment(user: Dict[str, Any], pickup_id: int, role_scope: str) -> None:
     """
-    Lightweight isolated fragment that keeps the live browser component supplied with
-    a fresh Bearer token on schedule and on explicit user click, without rerunning the
-    surrounding dashboard or remounting the main GPS iframe.
+    Keep the browser component supplied with fresh credentials in an isolated fragment.
     """
-    btn_key = f"gps_refresh_token_{role_scope}_{int(pickup_id)}"
-    force_refresh = False
-
-    col_info, col_btn = st.columns([3.2, 1.3], vertical_alignment="center")
-    with col_btn:
-        if st.button("Refresh GPS Token", key=btn_key, type="secondary", use_container_width=True):
-            force_refresh = True
+    signal_key = _token_refresh_signal_key(role_scope, pickup_id)
+    force_refresh = st.button(" ", key=signal_key)
 
     token = get_user_gps_token(user, force_refresh=force_refresh)
     if not token:
-        with col_info:
-            st.caption("Live GPS session unavailable (API_AUTH_SECRET not configured).")
         return
 
     token_key = _token_storage_key(role_scope, pickup_id)
@@ -290,13 +377,6 @@ def _render_gps_token_sync_fragment(user: Dict[str, Any], pickup_id: int, role_s
         role=str(user["role"]),
         pickup_id=int(pickup_id),
     )
-
-    with col_info:
-        if force_refresh:
-            st.caption("Live GPS session token refreshed without interrupting tracking.")
-        else:
-            st.caption("Live GPS session auto-refreshes in the background.")
-
 
 def render_collector_gps_broadcaster(
     pickup_id: int,
@@ -314,6 +394,7 @@ def render_collector_gps_broadcaster(
     - Clears persisted sharing state on Stop Sharing, logout, completed/cancelled pickup,
       or authorization failure.
     """
+    ensure_local_gps_api()
     token_key = _token_storage_key("collector", pickup_id)
     sharing_key = _sharing_storage_key(pickup_id)
 
@@ -339,7 +420,7 @@ def render_collector_gps_broadcaster(
     api_url = f"{get_gps_api_base_url()}/api/v1/gps/update"
     # Note: CFG intentionally omits the rotating token string so Streamlit never remounts
     # this iframe when the token refreshes in `_render_gps_token_sync_fragment`.
-    cfg = json.dumps(
+    cfg = _script_json(
         {
             "pickupId": int(pickup_id),
             "userId": int(user["id"]),
@@ -347,6 +428,7 @@ def render_collector_gps_broadcaster(
             "apiUrl": api_url,
             "intervalMs": GPS_INTERVAL_MS,
             "tokenStorageKey": token_key,
+            "refreshButtonSelector": f".st-key-{_token_refresh_signal_key('collector', pickup_id)} button",
             "sharingStorageKey": sharing_key,
             "canResume": bool(can_resume),
         }
@@ -478,6 +560,7 @@ def render_collector_gps_broadcaster(
           let sharing = false;
           let inFlight = false;
           let awaitingTokenRefresh = false;
+          let tokenRefreshRequested = false;
 
           function getStorage() {{
             try {{
@@ -510,6 +593,19 @@ def render_collector_gps_broadcaster(
               }}
             }} catch (e) {{}}
             return null;
+          }}
+
+          function requestTokenRefresh() {{
+            if (tokenRefreshRequested) return;
+            tokenRefreshRequested = true;
+            try {{
+              const refreshButton = window.parent.document.querySelector(CFG.refreshButtonSelector);
+              if (refreshButton) {{
+                refreshButton.click();
+                return;
+              }}
+            }} catch (e) {{}}
+            tokenRefreshRequested = false;
           }}
 
           function persistSharingState(active) {{
@@ -586,14 +682,6 @@ def render_collector_gps_broadcaster(
             setUi(message || "Live GPS sharing stopped.", "LIVE GPS · STOPPED", "");
           }}
 
-          async function parseErrorDetail(resp) {{
-            try {{
-              const data = await resp.json();
-              if (data && typeof data.detail === "string") return data.detail;
-            }} catch (e) {{}}
-            return "";
-          }}
-
           async function sendOnce() {{
             if (!sharing || inFlight) return;
             if (!navigator.geolocation) {{
@@ -604,7 +692,8 @@ def render_collector_gps_broadcaster(
             const liveToken = readLiveToken();
             if (!liveToken) {{
               awaitingTokenRefresh = true;
-              setUi("Waiting for a fresh GPS session token. Click <b>Refresh GPS Token</b> below if this persists.", "LIVE GPS · AUTH WAIT", "warn");
+              requestTokenRefresh();
+              setUi("Reconnecting to the live location service...", "LIVE GPS · RECONNECTING", "warn");
               return;
             }}
 
@@ -647,22 +736,9 @@ def render_collector_gps_broadcaster(
                       resp.status === 403
                     );
                   }} else if (resp.status === 401) {{
-                    const detail = await parseErrorDetail(resp);
                     awaitingTokenRefresh = true;
-                    // Keep `sharing = true` and `timerId` alive so token refresh resumes automatically
-                    if (detail.toLowerCase().includes("invalid")) {{
-                      setUi(
-                        "GPS API rejected the session token (" + detail + "). Click <b>Refresh GPS Token</b> below or verify the FastAPI backend on port 8001.",
-                        "LIVE GPS · AUTH RETRY",
-                        "warn"
-                      );
-                    }} else {{
-                      setUi(
-                        "Session token expired. Waiting for automatic token refresh (or click <b>Refresh GPS Token</b> below) — GPS sharing remains active.",
-                        "LIVE GPS · REFRESHING",
-                        "warn"
-                      );
-                    }}
+                    requestTokenRefresh();
+                    setUi("Connection interrupted. Reconnecting automatically...", "LIVE GPS · RECONNECTING", "warn");
                   }} else {{
                     setUi("GPS server returned HTTP " + resp.status + ". Will retry in 10 seconds.", "LIVE GPS · RETRYING", "err");
                   }}
@@ -670,6 +746,10 @@ def render_collector_gps_broadcaster(
                   setUi("Cannot reach Live GPS API (" + CFG.apiUrl + "). Make sure FastAPI is running on port 8001.", "LIVE GPS · OFFLINE", "err");
                 }} finally {{
                   inFlight = false;
+                  if (sharing && awaitingTokenRefresh && !tokenRefreshRequested) {{
+                    awaitingTokenRefresh = false;
+                    sendOnce();
+                  }}
                 }}
               }},
               (geoErr) => {{
@@ -711,6 +791,7 @@ def render_collector_gps_broadcaster(
 
           function onTokenUpdated(evt) {{
             if (!evt || !evt.detail || evt.detail.key !== CFG.tokenStorageKey) return;
+            tokenRefreshRequested = false;
             if (sharing && awaitingTokenRefresh && !inFlight) {{
               awaitingTokenRefresh = false;
               sendOnce();
@@ -729,10 +810,19 @@ def render_collector_gps_broadcaster(
               timerId = null;
             }}
             try {{
+              document.removeEventListener("visibilitychange", onVisibilityChange);
+              window.removeEventListener("pagehide", cleanup);
+              window.removeEventListener("beforeunload", cleanup);
               if (window.parent) {{
                 window.parent.removeEventListener("wastedash-gps-token-updated", onTokenUpdated);
               }}
             }} catch (e) {{}}
+          }}
+
+          function onVisibilityChange() {{
+            if (document.visibilityState === "visible" && sharing && !inFlight) {{
+              sendOnce();
+            }}
           }}
 
           window.__wdCollectorGpsController = {{ destroy: cleanup }};
@@ -742,6 +832,7 @@ def render_collector_gps_broadcaster(
             stopSharing("Live GPS sharing stopped by collector.", true, false);
           }});
 
+          document.addEventListener("visibilitychange", onVisibilityChange);
           window.addEventListener("pagehide", cleanup);
           window.addEventListener("beforeunload", cleanup);
 
@@ -763,27 +854,24 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
     Render a self-contained Leaflet + OpenStreetMap live map for a customer's active pickup.
     - Polls `GET /api/v1/gps/pickup/{pickup_id}` every 10 seconds with the customer's Bearer token.
     - Reads the latest Bearer token dynamically from same-origin storage on every poll
-      so background token refreshes never remount the Leaflet map or duplicate intervals.
-    - Displays collector marker when `has_location` is True (fresh <= 30s).
-    - Shows waiting state when `has_location` is False.
+      so background token refreshes do not remount the Leaflet map or duplicate intervals.
+    - Retains the last marker through stale/missing locations and transient failures.
     - Stops polling automatically if the pickup is completed/cancelled (HTTP 410) or unauthorized (403).
     """
+    ensure_local_gps_api()
     token = get_user_gps_token(user)
-    if not token:
-        st.info("Live GPS map is unavailable (API_AUTH_SECRET not configured).")
-        return
-
     token_key = _token_storage_key("customer", pickup_id)
-    _inject_token_into_browser(
-        token_key=token_key,
-        token=token,
-        user_id=int(user["id"]),
-        role=str(user["role"]),
-        pickup_id=int(pickup_id),
-    )
+    if token:
+        _inject_token_into_browser(
+            token_key=token_key,
+            token=token,
+            user_id=int(user["id"]),
+            role=str(user["role"]),
+            pickup_id=int(pickup_id),
+        )
 
     api_url = f"{get_gps_api_base_url()}/api/v1/gps/pickup/{int(pickup_id)}"
-    cfg = json.dumps(
+    cfg = _script_json(
         {
             "pickupId": int(pickup_id),
             "userId": int(user["id"]),
@@ -791,6 +879,8 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
             "apiUrl": api_url,
             "intervalMs": GPS_INTERVAL_MS,
             "tokenStorageKey": token_key,
+            "refreshButtonSelector": f".st-key-{_token_refresh_signal_key('customer', pickup_id)} button",
+            "locationStorageKey": _last_location_storage_key(user["id"], pickup_id),
             "collectorName": collector_name or "Collector Partner",
         }
     )
@@ -803,83 +893,237 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
       <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
       <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
       <style>
+        html, body {{
+          width: 100%;
+          height: 100%;
+          margin: 0;
+        }}
         body {{
           margin: 0;
           padding: 0;
-          font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+          font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
           background: transparent;
           color: #172D21;
         }}
         .map-wrap {{
+          box-sizing: border-box;
+          width: 100%;
+          height: 100%;
           background: #FFFFFF;
           border: 1px solid #CDE2D4;
-          border-radius: 16px;
-          padding: 12px 14px;
+          border-radius: 14px;
+          padding: 8px 10px;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
         }}
         .map-bar {{
           display: flex;
           justify-content: space-between;
           align-items: center;
           flex-wrap: wrap;
-          gap: 8px;
-          margin-bottom: 10px;
+          gap: 7px;
+          min-height: 40px;
+        }}
+        .collector-info {{
+          display: flex;
+          align-items: center;
+          gap: 9px;
+          min-width: 0;
+        }}
+        .collector-avatar {{
+          width: 36px;
+          height: 36px;
+          flex: 0 0 36px;
+          border-radius: 50%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: #FFFFFF;
+          background: #1B4332;
+        }}
+        .collector-avatar svg {{
+          width: 21px;
+          height: 21px;
+          fill: currentColor;
+        }}
+        .collector-copy {{
+          min-width: 0;
+        }}
+        .collector-name {{
+          color: #16382B;
+          font-size: 13px;
+          font-weight: 700;
+          line-height: 1.25;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }}
         .map-status {{
-          font-size: 13px;
-          font-weight: 600;
-          color: #1B4332;
+          margin-top: 2px;
+          color: #52796F;
+          font-size: 11.5px;
+          line-height: 1.25;
         }}
         .map-pill {{
-          font-size: 11px;
-          font-weight: 800;
-          padding: 4px 10px;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          flex: 0 0 auto;
+          padding: 5px 9px;
           border-radius: 999px;
-          background: #EAF7EE;
+          font-size: 10.5px;
+          font-weight: 800;
+          line-height: 1;
+          white-space: nowrap;
+        }}
+        .map-pill.live {{
+          background: #E8F5E9;
           color: #1B4332;
         }}
-        .map-pill.wait {{
+        .map-pill.reconnecting {{
           background: #FFF8E1;
-          color: #6D4C00;
+          color: #8A5A00;
         }}
-        .map-pill.off {{
+        .map-pill.waiting {{
           background: #ECEFF1;
           color: #546E7A;
         }}
+        .status-dot {{
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          flex: 0 0 7px;
+          background: currentColor;
+        }}
+        .map-pill.live .status-dot {{
+          animation: live-pulse 1.6s ease-out infinite;
+        }}
+        @keyframes live-pulse {{
+          0% {{ box-shadow: 0 0 0 0 rgba(27, 67, 50, 0.45); }}
+          70% {{ box-shadow: 0 0 0 5px rgba(27, 67, 50, 0); }}
+          100% {{ box-shadow: 0 0 0 0 rgba(27, 67, 50, 0); }}
+        }}
+        .map-canvas {{
+          position: relative;
+          flex: 1 1 auto;
+          min-height: 360px;
+          overflow: hidden;
+          border-radius: 12px;
+        }}
         #leafletMap {{
           width: 100%;
-          height: 290px;
+          height: 100%;
+          min-height: 360px;
           border-radius: 12px;
           border: 1px solid #E3ECE5;
+          box-sizing: border-box;
           display: none;
         }}
         #placeholder {{
+          position: absolute;
+          inset: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 20px;
+          box-sizing: border-box;
           background: #F8FAF7;
           border: 1px dashed #CDE2D4;
           border-radius: 12px;
-          padding: 28px 16px;
           text-align: center;
           color: #52796F;
-          font-size: 13.5px;
+          font-size: 13px;
+          line-height: 1.45;
+        }}
+        .recenter-btn {{
+          position: absolute;
+          top: 10px;
+          right: 10px;
+          z-index: 1000;
+          border: 1px solid #CDE2D4;
+          border-radius: 8px;
+          padding: 7px 10px;
+          background: #FFFFFF;
+          color: #1B4332;
+          box-shadow: 0 1px 5px rgba(15, 41, 30, 0.16);
+          font: 600 11px 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+          cursor: pointer;
+        }}
+        .wd-van-marker-shell {{
+          border: 0;
+          background: transparent;
+        }}
+        .wd-van-marker {{
+          width: 42px;
+          height: 42px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-sizing: border-box;
+          border: 3px solid #FFFFFF;
+          border-radius: 50%;
+          background: #1B4332;
+          box-shadow: 0 2px 8px rgba(15, 41, 30, 0.35);
+        }}
+        .wd-van-marker svg {{
+          width: 23px;
+          height: 23px;
+          fill: #FFFFFF;
+        }}
+        @media (max-width: 420px) {{
+          .map-wrap {{
+            padding: 7px;
+          }}
+          .map-bar {{
+            gap: 5px;
+          }}
+          .collector-avatar {{
+            width: 32px;
+            height: 32px;
+            flex-basis: 32px;
+          }}
+          .map-status {{
+            font-size: 10.5px;
+          }}
         }}
       </style>
     </head>
     <body>
       <div class="map-wrap">
         <div class="map-bar">
-          <div id="mapStatus" class="map-status">Checking live collector GPS for Pickup #{int(pickup_id)}...</div>
-          <span id="mapPill" class="map-pill wait">POLLING · 10s</span>
+          <div class="collector-info">
+            <div class="collector-avatar" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M3 6h11a2 2 0 0 1 2 2v2h2.4a2 2 0 0 1 1.6.8l1.5 2a2 2 0 0 1 .4 1.2V18h-1.1a3 3 0 0 1-5.8 0H9.9a3 3 0 0 1-5.8 0H3a1 1 0 0 1-1-1V8a2 2 0 0 1 1-2Zm13 6v3h5v-1.3L19.5 12H16ZM7 16a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm11 0a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z"/></svg>
+            </div>
+            <div class="collector-copy">
+              <div id="collectorName" class="collector-name"></div>
+              <div id="mapStatus" class="map-status">Waiting for collector location</div>
+            </div>
+          </div>
+          <span id="mapPill" class="map-pill waiting">
+            <span class="status-dot"></span>
+            <span id="mapPillText">Waiting</span>
+          </span>
         </div>
-        <div id="placeholder">Waiting for your collector to start sharing live GPS...</div>
-        <div id="leafletMap"></div>
+        <div class="map-canvas">
+          <div id="leafletMap"></div>
+          <div id="placeholder">Waiting for the collector to share a location.</div>
+          <button id="recenterBtn" class="recenter-btn" type="button" style="display:none;">Recenter</button>
+        </div>
       </div>
 
       <script>
         (function() {{
           const CFG = {cfg};
+          const collectorNameEl = document.getElementById("collectorName");
           const statusEl = document.getElementById("mapStatus");
           const pillEl = document.getElementById("mapPill");
+          const pillTextEl = document.getElementById("mapPillText");
           const mapDiv = document.getElementById("leafletMap");
           const placeholder = document.getElementById("placeholder");
+          const recenterBtn = document.getElementById("recenterBtn");
+          collectorNameEl.textContent = CFG.collectorName;
 
           if (window.__wdCustomerMapController && typeof window.__wdCustomerMapController.destroy === "function") {{
             window.__wdCustomerMapController.destroy();
@@ -891,6 +1135,11 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           let pollingActive = true;
           let inFlight = false;
           let awaitingTokenRefresh = false;
+          let tokenRefreshRequested = false;
+          let lastLocation = null;
+          let lastLocationAt = 0;
+          let reconnectTimerId = null;
+          let mapResizeObserver = null;
 
           function getStorage() {{
             try {{
@@ -925,6 +1174,19 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
             return null;
           }}
 
+          function requestTokenRefresh() {{
+            if (tokenRefreshRequested) return;
+            tokenRefreshRequested = true;
+            try {{
+              const refreshButton = window.parent.document.querySelector(CFG.refreshButtonSelector);
+              if (refreshButton) {{
+                refreshButton.click();
+                return;
+              }}
+            }} catch (e) {{}}
+            tokenRefreshRequested = false;
+          }}
+
           function clearTokenState() {{
             const store = getStorage();
             try {{
@@ -937,7 +1199,68 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
             }} catch (e) {{}}
           }}
 
+          function persistLastLocation() {{
+            const store = getStorage();
+            if (!store || !lastLocation) return;
+            try {{
+              store.setItem(CFG.locationStorageKey, JSON.stringify({{
+                latitude: lastLocation.latitude,
+                longitude: lastLocation.longitude,
+                lastSeenAt: lastLocationAt,
+                uid: CFG.userId,
+                pickupId: CFG.pickupId,
+              }}));
+            }} catch (e) {{}}
+          }}
+
+          function readLastLocation() {{
+            const store = getStorage();
+            if (!store) return null;
+            try {{
+              const saved = JSON.parse(store.getItem(CFG.locationStorageKey) || "null");
+              if (!saved || saved.uid !== CFG.userId || saved.pickupId !== CFG.pickupId) return null;
+              if (!Number.isFinite(saved.latitude) || !Number.isFinite(saved.longitude) ||
+                  !Number.isFinite(saved.lastSeenAt)) return null;
+              return saved;
+            }} catch (e) {{
+              return null;
+            }}
+          }}
+
+          function clearLastLocation() {{
+            const store = getStorage();
+            try {{
+              if (store) store.removeItem(CFG.locationStorageKey);
+            }} catch (e) {{}}
+          }}
+
+          function invalidateVisibleMap() {{
+            if (!map) return;
+            const rect = mapDiv.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) map.invalidateSize();
+          }}
+
+          function setPill(state, label) {{
+            pillEl.className = "map-pill " + state;
+            pillTextEl.textContent = label;
+          }}
+
+          function formatAge(ageSeconds, stale) {{
+            const age = Math.max(0, Math.floor(ageSeconds));
+            if (age < 5) return stale ? "Last seen just now" : "Updated just now";
+            if (age < 60) return (stale ? "Last seen " : "Updated ") + age + " sec ago";
+            const minutes = Math.floor(age / 60);
+            return (stale ? "Last seen " : "Updated ") + minutes + " min ago";
+          }}
+
+          if (typeof ResizeObserver !== "undefined") {{
+            mapResizeObserver = new ResizeObserver(invalidateVisibleMap);
+            mapResizeObserver.observe(mapDiv);
+          }}
+          window.addEventListener("resize", invalidateVisibleMap);
+
           function ensureMap(lat, lng) {{
+            const wasHidden = mapDiv.style.display === "none" || mapDiv.getBoundingClientRect().width === 0;
             placeholder.style.display = "none";
             mapDiv.style.display = "block";
             if (!map) {{
@@ -946,22 +1269,70 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
                 maxZoom: 19,
                 attribution: "&copy; OpenStreetMap contributors",
               }}).addTo(map);
-              marker = L.marker([lat, lng]).addTo(map);
-              marker.bindPopup("<b>" + CFG.collectorName + "</b><br>Pickup #" + CFG.pickupId).openPopup();
-              setTimeout(() => map.invalidateSize(), 150);
+              const vanIcon = L.divIcon({{
+                className: "wd-van-marker-shell",
+                html: '<div class="wd-van-marker"><svg viewBox="0 0 24 24"><path d="M3 6h11a2 2 0 0 1 2 2v2h2.4a2 2 0 0 1 1.6.8l1.5 2a2 2 0 0 1 .4 1.2V18h-1.1a3 3 0 0 1-5.8 0H9.9a3 3 0 0 1-5.8 0H3a1 1 0 0 1-1-1V8a2 2 0 0 1 1-2Zm13 6v3h5v-1.3L19.5 12H16ZM7 16a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm11 0a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z"/></svg></div>',
+                iconSize: [42, 42],
+                iconAnchor: [21, 21],
+              }});
+              marker = L.marker([lat, lng], {{ icon: vanIcon }}).addTo(map);
+              setTimeout(invalidateVisibleMap, 150);
             }} else {{
               marker.setLatLng([lat, lng]);
-              map.panTo([lat, lng], {{ animate: true }});
+              if (wasHidden) setTimeout(invalidateVisibleMap, 150);
+            }}
+            recenterBtn.style.display = "block";
+          }}
+
+          function recenterMap() {{
+            if (map && lastLocation) {{
+              map.setView(
+                [lastLocation.latitude, lastLocation.longitude],
+                map.getZoom(),
+                {{ animate: true }}
+              );
             }}
           }}
 
-          function showPlaceholder(msg, pillText, pillClass) {{
+          recenterBtn.addEventListener("click", event => {{
+            event.preventDefault();
+            event.stopPropagation();
+            recenterMap();
+          }});
+
+          function showWaiting(msg) {{
+            if (reconnectTimerId !== null) {{
+              clearInterval(reconnectTimerId);
+              reconnectTimerId = null;
+            }}
             mapDiv.style.display = "none";
+            recenterBtn.style.display = "none";
             placeholder.style.display = "block";
             placeholder.textContent = msg;
             statusEl.textContent = msg;
-            pillEl.textContent = pillText;
-            pillEl.className = "map-pill " + (pillClass || "wait");
+            setPill("waiting", "Waiting");
+          }}
+
+          function updateReconnectingStatus() {{
+            if (!lastLocation) return;
+            statusEl.textContent = formatAge((Date.now() - lastLocationAt) / 1000, true);
+            setPill("reconnecting", "Reconnecting");
+          }}
+
+          function showReconnecting() {{
+            if (!lastLocation) {{
+              showWaiting("Waiting for collector location");
+              return;
+            }}
+            const wasHidden = mapDiv.style.display === "none" || mapDiv.getBoundingClientRect().width === 0;
+            placeholder.style.display = "none";
+            mapDiv.style.display = "block";
+            recenterBtn.style.display = "block";
+            if (wasHidden) setTimeout(invalidateVisibleMap, 150);
+            updateReconnectingStatus();
+            if (reconnectTimerId === null) {{
+              reconnectTimerId = setInterval(updateReconnectingStatus, 1000);
+            }}
           }}
 
           function stopPolling(clearToken) {{
@@ -971,17 +1342,16 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
               clearInterval(timerId);
               timerId = null;
             }}
+            if (reconnectTimerId !== null) {{
+              clearInterval(reconnectTimerId);
+              reconnectTimerId = null;
+            }}
+            lastLocation = null;
+            lastLocationAt = 0;
+            clearLastLocation();
             if (clearToken === true) {{
               clearTokenState();
             }}
-          }}
-
-          async function parseErrorDetail(resp) {{
-            try {{
-              const data = await resp.json();
-              if (data && typeof data.detail === "string") return data.detail;
-            }} catch (e) {{}}
-            return "";
           }}
 
           async function pollLocation() {{
@@ -989,7 +1359,8 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
             const liveToken = readLiveToken();
             if (!liveToken) {{
               awaitingTokenRefresh = true;
-              showPlaceholder("Waiting for live GPS session token... Click Refresh GPS Token below if needed.", "AUTH WAIT", "wait");
+              requestTokenRefresh();
+              showReconnecting();
               return;
             }}
 
@@ -1004,35 +1375,22 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
 
               if (resp.status === 410) {{
                 stopPolling(true);
-                showPlaceholder("Pickup is no longer active. Live GPS tracking has ended.", "TRACKING ENDED", "off");
+                showWaiting("Tracking has ended for this pickup.");
                 return;
               }}
               if (resp.status === 403 || resp.status === 404) {{
                 stopPolling(true);
-                showPlaceholder("Live GPS tracking is not available for this pickup.", "UNAVAILABLE", "off");
+                showWaiting("Location is unavailable for this pickup.");
                 return;
               }}
               if (resp.status === 401) {{
-                const detail = await parseErrorDetail(resp);
                 awaitingTokenRefresh = true;
-                // Keep polling interval alive so a refreshed token resumes tracking automatically
-                if (detail.toLowerCase().includes("invalid")) {{
-                  showPlaceholder(
-                    "GPS API rejected the session token (" + detail + "). Click Refresh GPS Token below or check the FastAPI backend on port 8001.",
-                    "AUTH RETRY",
-                    "wait"
-                  );
-                }} else {{
-                  showPlaceholder(
-                    "Session token expired. Waiting for automatic refresh (or click Refresh GPS Token below)...",
-                    "REFRESHING",
-                    "wait"
-                  );
-                }}
+                requestTokenRefresh();
+                showReconnecting();
                 return;
               }}
               if (!resp.ok) {{
-                showPlaceholder("Live tracking service returned HTTP " + resp.status + ". Retrying...", "RETRYING", "wait");
+                showReconnecting();
                 return;
               }}
 
@@ -1040,23 +1398,35 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
               const data = await resp.json();
               if (data.has_location && data.location) {{
                 const loc = data.location;
+                const reportedAge = Number(loc.age_seconds);
+                const age = Math.round(Number.isFinite(reportedAge) ? Math.max(0, reportedAge) : 0);
+                lastLocation = {{ latitude: loc.latitude, longitude: loc.longitude }};
+                lastLocationAt = Date.now() - age * 1000;
+                persistLastLocation();
                 ensureMap(loc.latitude, loc.longitude);
-                const age = Math.round(loc.age_seconds || 0);
-                statusEl.textContent = CFG.collectorName + " · Live location updated " + age + "s ago (" + loc.latitude.toFixed(5) + ", " + loc.longitude.toFixed(5) + ")";
-                pillEl.textContent = "LIVE · OSM";
-                pillEl.className = "map-pill";
+                if (reconnectTimerId !== null) {{
+                  clearInterval(reconnectTimerId);
+                  reconnectTimerId = null;
+                }}
+                statusEl.textContent = formatAge(age, false);
+                setPill("live", "Live");
               }} else {{
-                showPlaceholder("Waiting for collector's live GPS signal (auto-refreshes every 10s)...", "WAITING", "wait");
+                showReconnecting();
               }}
             }} catch (err) {{
-              showPlaceholder("Live GPS service is offline (port 8001). Retrying every 10s...", "OFFLINE", "off");
+              showReconnecting();
             }} finally {{
               inFlight = false;
+              if (pollingActive && awaitingTokenRefresh && !tokenRefreshRequested) {{
+                awaitingTokenRefresh = false;
+                pollLocation();
+              }}
             }}
           }}
 
           function onTokenUpdated(evt) {{
             if (!evt || !evt.detail || evt.detail.key !== CFG.tokenStorageKey) return;
+            tokenRefreshRequested = false;
             if (pollingActive && awaitingTokenRefresh && !inFlight) {{
               awaitingTokenRefresh = false;
               pollLocation();
@@ -1074,6 +1444,15 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
               clearInterval(timerId);
               timerId = null;
             }}
+            if (reconnectTimerId !== null) {{
+              clearInterval(reconnectTimerId);
+              reconnectTimerId = null;
+            }}
+            if (mapResizeObserver) {{
+              mapResizeObserver.disconnect();
+              mapResizeObserver = null;
+            }}
+            window.removeEventListener("resize", invalidateVisibleMap);
             try {{
               if (window.parent) {{
                 window.parent.removeEventListener("wastedash-gps-token-updated", onTokenUpdated);
@@ -1082,6 +1461,14 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           }}
 
           window.__wdCustomerMapController = {{ destroy: cleanup }};
+
+          const cachedLocation = readLastLocation();
+          if (cachedLocation) {{
+            lastLocation = {{ latitude: cachedLocation.latitude, longitude: cachedLocation.longitude }};
+            lastLocationAt = cachedLocation.lastSeenAt;
+            ensureMap(lastLocation.latitude, lastLocation.longitude);
+            showReconnecting();
+          }}
 
           pollLocation();
           timerId = setInterval(pollLocation, CFG.intervalMs);
@@ -1093,5 +1480,6 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
     </body>
     </html>
     """
-    components.html(html_code, height=370, scrolling=False)
+    # Keep polling in the browser so scheduled Streamlit reruns do not remount the map iframe.
+    components.html(html_code, height=CUSTOMER_MAP_EXPANDED_HEIGHT, scrolling=False)
     _render_gps_token_sync_fragment(user=user, pickup_id=pickup_id, role_scope="customer")

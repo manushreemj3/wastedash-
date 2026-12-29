@@ -6,7 +6,7 @@ Covers:
 2. +5 points for successful completed collection
 3. +10 bonus points on every 3rd cumulative perfect collection (3, 6, ...)
 4. Verified segregation violation: +5 collection, -2 penalty (net +3), does NOT count toward or reset perfect count
-5. Uncertain inspection (collector/blurry/API issue): +5 collection, NO penalty, does not count as perfect
+5. Uncertain inspection remains pending and cannot earn completion rewards until resolved
 6. Cancelled pickups earn/lose 0 points
 7. Duplicate completion and duplicate process_pickup_rewards calls never double-award points
 8. Points balance never falls below zero
@@ -14,12 +14,20 @@ Covers:
 """
 
 import json
+import sys
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-import db
-import gemini_vision_service
-import inspection_service
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(_ROOT_DIR), str(_ROOT_DIR / "backend"), str(_ROOT_DIR / "frontend"), str(_TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from backend import db
+from backend import gemini_vision_service
+from backend import inspection_service
 from test_ai_quiz import _FakeDB
 from test_waste_inspection import _make_sample_image_bytes
 
@@ -148,17 +156,17 @@ class TestPointsAndRewardsSystem(unittest.TestCase):
         self.assertEqual(s_after_4["points_balance"], 28)
         self.assertEqual(s_after_4["perfect_collections_count"], 3)
 
-    def test_uncertain_inspection_does_not_penalize_customer(self):
-        self._run_pickup("uncertain", complete=True)
+    def test_uncertain_inspection_blocks_completion_without_penalizing_customer(self):
+        bid = self._run_pickup("uncertain", complete=False)
+        self.assertFalse(db.complete_booking(bid, self.coll_id))
         s = db.get_customer_rewards_summary(self.cust_id)
-        self.assertEqual(s["points_balance"], 5)
+        self.assertEqual(s["points_balance"], 0)
         self.assertEqual(s["perfect_collections_count"], 0)
-        self.assertEqual(len(s["transactions"]), 1)
-        self.assertEqual(s["transactions"][0]["points"], 5)
+        self.assertEqual(len(s["transactions"]), 0)
 
     def test_cancelled_pickup_earns_or_loses_no_points(self):
         bid = db.create_booking(self.cust_id, "Dry waste", "1 bag", "2026-11-29", "10:00 AM - 12:00 PM", "Flat 202")
-        db.update_booking_status(bid, "Cancelled")
+        db.update_booking_status(bid, "Cancelled", self.cust_id)
         res = db.process_pickup_rewards(bid, self.cust_id)
         self.assertFalse(res["processed"])
         s = db.get_customer_rewards_summary(self.cust_id)
@@ -179,7 +187,7 @@ class TestPointsAndRewardsSystem(unittest.TestCase):
 
     def test_points_never_fall_below_zero(self):
         # Even if a customer starts at 0 and somehow has only a violation penalty evaluated
-        b1 = self._run_pickup("confirmed", complete=True)
+        self._run_pickup("confirmed", complete=True)
         s = db.get_customer_rewards_summary(self.cust_id)
         self.assertEqual(s["points_balance"], 3)  # +5 - 2 = 3 >= 0
         self.assertGreaterEqual(s["points_balance"], 0)

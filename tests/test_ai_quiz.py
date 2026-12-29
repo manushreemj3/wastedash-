@@ -14,13 +14,24 @@ Covers:
 """
 
 import json
+import os
 import random
+import sys
+from pathlib import Path
+from contextlib import redirect_stdout
+from io import StringIO
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import db
-import groq_quiz_service
-import quiz_service
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+for _p in (str(_ROOT_DIR), str(_ROOT_DIR / "backend"), str(_ROOT_DIR / "frontend")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from backend import db
+from backend import groq_quiz_service
+from backend import quiz_service
+from pymongo.errors import DuplicateKeyError
 
 
 class _FakeInsertResult:
@@ -123,7 +134,23 @@ class _FakeCollection:
             return _FakeUpdateResult(1)
         return _FakeUpdateResult(0)
 
+    def update_many(self, query, update):
+        modified_count = 0
+        for doc in self.docs:
+            if self._matches(doc, query):
+                if "$set" in update:
+                    doc.update(update["$set"])
+                modified_count += 1
+        return _FakeUpdateResult(modified_count)
+
+    def create_index(self, keys, **kwargs):
+        return kwargs.get("name", str(keys))
+
+    def aggregate(self, pipeline):
+        return []
+
     def find_one_and_update(self, query, update, upsert=False, return_document=None):
+        del return_document
         for d in self.docs:
             if self._matches(d, query):
                 if "$inc" in update:
@@ -158,6 +185,188 @@ class _FakeDB:
         self.customer_suspensions = _FakeCollection()
         self.reward_transactions = _FakeCollection()
         self.counters = _FakeCollection()
+
+
+class TestBookingSafety(unittest.TestCase):
+    def setUp(self):
+        self.fake_db = _FakeDB()
+        self.db_patch = patch.object(db, "get_db", return_value=self.fake_db)
+        self.db_patch.start()
+        self.customer_id = db.create_user("Customer", "customer@example.com", "password123", role="customer")
+        self.other_customer_id = db.create_user("Other", "other@example.com", "password123", role="customer")
+
+    def tearDown(self):
+        self.db_patch.stop()
+
+    def _create_open_booking(self, customer_id=None):
+        return db.create_booking(
+            customer_id=customer_id or self.customer_id,
+            waste_type="Wet waste",
+            quantity="1 bag",
+            pickup_date="2026-12-29",
+            pickup_slot="8:00 AM - 10:00 AM",
+            address="Test address",
+        )
+
+    def test_create_booking_stores_one_waste_type_and_legacy_fields(self):
+        booking_id = self._create_open_booking()
+        booking = self.fake_db.bookings.find_one({"id": booking_id})
+        self.assertEqual(
+            booking["waste_items"],
+            [{"waste_type": "Wet waste", "quantity": "1 bag"}],
+        )
+        self.assertEqual(booking["waste_type"], "Wet waste")
+        self.assertEqual(booking["quantity"], "1 bag")
+
+    def test_create_booking_stores_two_types_as_one_booking(self):
+        booking_id = db.create_booking(
+            customer_id=self.customer_id,
+            waste_type="Wet waste",
+            quantity="1 bag",
+            pickup_date="2026-12-29",
+            pickup_slot="8:00 AM - 10:00 AM",
+            address="Test address",
+            waste_items=[
+                {"waste_type": "Wet waste", "quantity": "1 bag"},
+                {"waste_type": "Dry waste", "quantity": "2 bags"},
+            ],
+        )
+        booking = self.fake_db.bookings.find_one({"id": booking_id})
+        self.assertEqual(
+            booking["waste_items"],
+            [
+                {"waste_type": "Wet waste", "quantity": "1 bag"},
+                {"waste_type": "Dry waste", "quantity": "2 bags"},
+            ],
+        )
+        self.assertEqual(booking["waste_type"], "Wet waste + Dry waste")
+        self.assertEqual(booking["quantity"], "Wet waste: 1 bag + Dry waste: 2 bags")
+
+    def test_create_booking_stores_all_three_types_as_one_booking(self):
+        booking_id = db.create_booking(
+            customer_id=self.customer_id,
+            waste_type="Wet waste",
+            quantity="1 bag",
+            pickup_date="2026-12-29",
+            pickup_slot="8:00 AM - 10:00 AM",
+            address="Test address",
+            waste_items=[
+                {"waste_type": "Wet waste", "quantity": "1 bag"},
+                {"waste_type": "Dry waste", "quantity": "2 bags"},
+                {"waste_type": "Sanitary waste", "quantity": "1 wrapped bundle"},
+            ],
+        )
+        booking = self.fake_db.bookings.find_one({"id": booking_id})
+        self.assertEqual(len(self.fake_db.bookings.docs), 1)
+        self.assertEqual(
+            booking["waste_items"],
+            [
+                {"waste_type": "Wet waste", "quantity": "1 bag"},
+                {"waste_type": "Dry waste", "quantity": "2 bags"},
+                {"waste_type": "Sanitary waste", "quantity": "1 wrapped bundle"},
+            ],
+        )
+        self.assertEqual(booking["waste_type"], "Wet waste + Dry waste + Sanitary waste")
+        self.assertEqual(
+            booking["quantity"],
+            "Wet waste: 1 bag + Dry waste: 2 bags + Sanitary waste: 1 wrapped bundle",
+        )
+
+    def test_create_booking_rejects_duplicate_waste_types(self):
+        with self.assertRaisesRegex(ValueError, "same waste type twice"):
+            db.create_booking(
+                customer_id=self.customer_id,
+                waste_type="Wet waste",
+                quantity="1 bag",
+                pickup_date="2026-12-29",
+                pickup_slot="8:00 AM - 10:00 AM",
+                address="Test address",
+                waste_items=[
+                    {"waste_type": "Wet waste", "quantity": "1 bag"},
+                    {"waste_type": " wet WASTE ", "quantity": "2 bags"},
+                    {"waste_type": "Sanitary waste", "quantity": "1 bundle"},
+                ],
+            )
+
+    def test_customer_cancellation_requires_owner_and_open_status(self):
+        booking_id = self._create_open_booking()
+        self.assertFalse(db.update_booking_status(booking_id, "Cancelled", self.other_customer_id))
+        self.assertEqual(db.get_booking_by_id(booking_id)["status"], "Open")
+        self.assertTrue(db.update_booking_status(booking_id, "Cancelled", self.customer_id))
+        self.assertEqual(db.get_booking_by_id(booking_id)["status"], "Cancelled")
+        self.assertFalse(db.update_booking_status(booking_id, "Cancelled", self.customer_id))
+        with self.assertRaises(ValueError):
+            db.update_booking_status(booking_id, "Open", self.customer_id)
+
+    def test_collector_duplicate_key_race_is_rejected(self):
+        booking_id = self._create_open_booking()
+        with patch.object(
+            self.fake_db.bookings,
+            "update_one",
+            side_effect=DuplicateKeyError("active collector already indexed"),
+        ):
+            self.assertFalse(db.accept_booking(booking_id, 77))
+
+    def test_active_collector_index_is_partial_named_and_reports_duplicates(self):
+        with patch.object(self.fake_db.bookings, "create_index") as create_index:
+            db._ensure_active_collector_index(self.fake_db.bookings)
+        create_index.assert_called_once_with(
+            "collector_id",
+            unique=True,
+            partialFilterExpression={"status": "in_progress"},
+            name="one_active_job_per_collector",
+        )
+
+        with patch.object(
+            self.fake_db.bookings,
+            "create_index",
+            side_effect=DuplicateKeyError("duplicate active jobs"),
+        ), patch.object(
+            self.fake_db.bookings,
+            "aggregate",
+            return_value=[{"_id": 77, "booking_ids": [2, 3], "count": 2}],
+        ), redirect_stdout(StringIO()) as output:
+            with self.assertRaises(DuplicateKeyError):
+                db._ensure_active_collector_index(self.fake_db.bookings)
+        self.assertIn("one_active_job_per_collector", output.getvalue())
+        self.assertIn("booking_ids", output.getvalue())
+
+    def test_demo_seed_is_opt_in_and_migrates_legacy_bookings(self):
+        existing_user_count = len(self.fake_db.users.docs)
+        self.fake_db.bookings.insert_one({"id": 10, "status": "Accepted"})
+        self.fake_db.bookings.insert_one({"id": 11, "status": "Picked up"})
+        with patch.dict(os.environ, {"SEED_DEMO_DATA": "false"}):
+            db.seed_demo_data(self.fake_db)
+        self.assertEqual(len(self.fake_db.users.docs), existing_user_count)
+        self.assertEqual(
+            [doc["status"] for doc in self.fake_db.bookings.docs],
+            ["in_progress", "in_progress"],
+        )
+
+        enabled_db = _FakeDB()
+        with patch.dict(os.environ, {"SEED_DEMO_DATA": "true"}):
+            db.seed_demo_data(enabled_db)
+        self.assertEqual(len(enabled_db.users.docs), 2)
+        self.assertEqual(
+            enabled_db.bookings.find_one({"id": 2})["status"],
+            "in_progress",
+        )
+
+    def test_init_migrates_legacy_bookings_when_demo_data_is_disabled(self):
+        test_db = _FakeDB()
+        test_db.bookings.insert_one({"id": 10, "status": "Accepted"})
+        test_db.bookings.insert_one({"id": 11, "status": "Picked up"})
+        client = Mock()
+        with patch.dict(os.environ, {"SEED_DEMO_DATA": "false"}), \
+             patch.object(db, "_db_initialized", False), \
+             patch.object(db, "get_db", return_value=test_db), \
+             patch.object(db, "get_client", return_value=client):
+            self.assertTrue(db.init_db(force=True))
+        self.assertEqual(
+            [doc["status"] for doc in test_db.bookings.docs],
+            ["in_progress", "in_progress"],
+        )
+        self.assertEqual(test_db.users.docs, [])
 
 
 def _sample_valid_groq_json():

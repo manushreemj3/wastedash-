@@ -12,10 +12,10 @@ Enforces:
 
 from datetime import datetime
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-import db
-import groq_quiz_service
+from backend import db
+from backend import groq_quiz_service
 
 PASS_THRESHOLD = 4
 TOTAL_QUESTIONS = groq_quiz_service.QUIZ_QUESTION_COUNT

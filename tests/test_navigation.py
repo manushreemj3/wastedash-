@@ -1,9 +1,16 @@
 """Unit tests for customer-address Google Maps navigation helpers."""
 
-import unittest
+import sys
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+import unittest
 
-import navigation_utils
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+for _p in (str(_ROOT_DIR), str(_ROOT_DIR / "backend"), str(_ROOT_DIR / "frontend")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from frontend import navigation_utils
 
 
 class TestGoogleMapsNavigation(unittest.TestCase):

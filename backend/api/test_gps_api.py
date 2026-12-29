@@ -15,8 +15,16 @@ Covers:
 
 from datetime import datetime, timedelta, timezone
 import os
+import sys
+from pathlib import Path
 import unittest
 from unittest.mock import patch
+
+_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+_BACKEND_DIR = _ROOT_DIR / "backend"
+for _p in (str(_ROOT_DIR), str(_BACKEND_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials

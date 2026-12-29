@@ -21,7 +21,8 @@ load_dotenv()
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
+    del app
     database.ensure_gps_indexes()
     yield
 

@@ -7,9 +7,14 @@ including a MongoDB TTL expiry index so stale GPS coordinates are automatically 
 """
 
 import os
+from pathlib import Path
 import pymongo
 from dotenv import load_dotenv
 
+_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+_ENV_PATH = _ROOT_DIR / ".env"
+if _ENV_PATH.exists():
+    load_dotenv(dotenv_path=_ENV_PATH)
 load_dotenv()
 
 _client = None
@@ -24,6 +29,8 @@ CANCELLED_BOOKING_STATUSES = ("Cancelled", "cancelled")
 def get_client():
     global _client
     if _client is None:
+        if _ENV_PATH.exists():
+            load_dotenv(dotenv_path=_ENV_PATH)
         load_dotenv()
         uri = (os.getenv("MONGODB_URI") or "").strip()
         if not uri:

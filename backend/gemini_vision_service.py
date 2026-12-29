@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -23,22 +24,11 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_VISION_MODEL = "gemini-3.8-flash"
-# Fast, reliable Flash models first for immediate failover when the primary model has a 503 spike
-FALLBACK_FLASH_MODELS = (
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-)
-
-# Short per-model cooldown (seconds) when a model returns 503/404 so subsequent calls don't stall
-_MODEL_COOLDOWN_SECONDS = 180
-_MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
+VISION_REQUEST_TIMEOUT_MS = 15_000
+MODEL_LIST_TIMEOUT_MS = 2_000
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-MAX_IMAGE_DIM = 1280
+MAX_IMAGE_DIM = 1024
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 FORMAT_TO_MIME = {
     "JPEG": "image/jpeg",
@@ -56,6 +46,15 @@ VALID_VIOLATION_CATEGORIES = {
     "none",
     "uncertain",
 }
+
+
+def _log_full_exception(message: str, *args: Any, api_key: Optional[str] = None) -> None:
+    """Write the full traceback while ensuring credentials never reach the terminal."""
+    formatted_message = message % args if args else message
+    details = traceback.format_exc()
+    if api_key:
+        details = details.replace(api_key, "[REDACTED]")
+    logger.error("%s\n%s", formatted_message, details)
 
 
 def _get_gemini_config() -> Tuple[Optional[str], str]:
@@ -126,15 +125,18 @@ def preprocess_and_validate_image(image_bytes: bytes) -> Tuple[bytes, str, Dict[
 
 
 def _build_inspection_prompt(expected_waste_type: Optional[str] = None) -> str:
-    expected_line = (
-        f"Booked / expected waste category for this pickup: {expected_waste_type.strip()}.\n"
-        if expected_waste_type and expected_waste_type.strip()
-        else "Booked / expected waste category: Not specified (check general household segregation).\n"
-    )
+    expected_category = str(expected_waste_type or "").strip()
+    if expected_category:
+        expected_line = f"Booked / expected waste category for THIS photo: {expected_category}.\n"
+    else:
+        expected_line = "Booked / expected waste category: Not specified (check general household segregation).\n"
 
     return (
         "You are a strict household waste segregation visual inspector for WasteDash.\n"
         f"{expected_line}\n"
+        "Inspect this photograph only against the single waste category named for THIS photo. "
+        "Any clearly visible waste from another category is a violation, even if it is separately bagged "
+        "or that other category is also booked for the same pickup. Do not treat other booked categories as allowed here.\n"
         "Household segregation standards:\n"
         "- Wet waste (Organic/Biodegradable): food scraps, fruit/vegetable peels, cooked leftovers, coffee grounds, eggshells, leaves. No plastics, foil, or sanitary items.\n"
         "- Dry waste (Recyclable): clean, dry cardboard, paper, rinsed plastic bottles/containers, metal cans, clean glass. No wet food, greasy/soiled paper, or sanitary items.\n"
@@ -146,8 +148,9 @@ def _build_inspection_prompt(expected_waste_type: Optional[str] = None) -> str:
         "3. If the image is blurry, too dark, out of focus, shows only a closed/opaque bag, contains no visible waste, "
         "or does not provide enough visual evidence to verify segregation, you MUST return status=\"uncertain\".\n"
         "4. Return status=\"confirmed\" ONLY when a clear segregation violation is directly visible "
-        "(e.g., mixed wet & dry waste, wrong category vs booked waste type, contaminated recyclables, unwrapped sanitary waste, or hazardous/e-waste mixed in).\n"
-        "5. Return status=\"not_detected\" ONLY when waste is clearly visible and appears properly segregated for the booked category with no visible violation.\n\n"
+        "(e.g., waste outside the single category booked for this photo, contaminated recyclables, "
+        "unwrapped sanitary waste, or hazardous/e-waste mixed in).\n"
+        "5. Return status=\"not_detected\" ONLY when waste is clearly visible and appears properly segregated for the single category booked for this photo with no visible violation.\n\n"
         "Respond ONLY with a valid JSON object matching this exact schema (no markdown fences, no extra text):\n"
         "{\n"
         '  "status": "confirmed | not_detected | uncertain",\n'
@@ -276,32 +279,63 @@ def _call_gemini_vision_api(
 ) -> Tuple[str, str]:
     """
     Call Google Gemini Vision using the official `google-genai` SDK.
-    Uses a crisp timeout and disables slow multi-retry 503 backoff per model so
-    failover to a healthy compatible Gemini Flash model happens in <1 second.
+    Tries the configured model and at most one fallback available to this API key.
     Returns (response_text, model_used).
     """
     from google import genai
     from google.genai import types
 
-    http_opts_kwargs: Dict[str, Any] = {"timeout": 25_000}
+    discovery_options: Dict[str, Any] = {"timeout": MODEL_LIST_TIMEOUT_MS}
+    request_options: Dict[str, Any] = {"timeout": VISION_REQUEST_TIMEOUT_MS}
     if hasattr(types, "HttpRetryOptions"):
-        http_opts_kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(**http_opts_kwargs))
+        retry_options = types.HttpRetryOptions(attempts=1)
+        discovery_options["retry_options"] = retry_options
+        request_options["retry_options"] = retry_options
+
+    discovery_client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(**discovery_options),
+    )
+    fallback_model = None
+    compatible = []
+    try:
+        available_models = discovery_client.models.list()
+        for model_info in available_models:
+            model_name = getattr(model_info, "name", None)
+            actions = getattr(model_info, "supported_actions", None) or []
+            if not model_name or "generatecontent" not in {
+                str(action).replace("_", "").lower() for action in actions
+            }:
+                continue
+            candidate = str(model_name)
+            if candidate.startswith("models/"):
+                candidate = candidate[len("models/"):]
+            if candidate != model and candidate.lower().startswith("gemini"):
+                compatible.append(candidate)
+    except Exception as exc:
+        _log_full_exception(
+            "Gemini model discovery failed (timeout=%dms)",
+            MODEL_LIST_TIMEOUT_MS,
+            api_key=api_key,
+        )
+
+    candidates = [model]
+    if "gemini-3.5-flash-lite" in compatible:
+        fallback_model = "gemini-3.5-flash-lite"
+    elif compatible:
+        compatible.sort(key=lambda candidate: ("flash" not in candidate.lower(), candidate.lower()))
+        fallback_model = compatible[0]
+    if fallback_model:
+        candidates.append(fallback_model)
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(**request_options),
+    )
     image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
-
-    all_candidates: List[str] = [model]
-    for fb in FALLBACK_FLASH_MODELS:
-        if fb not in all_candidates:
-            all_candidates.append(fb)
-
-    # Try models not currently in 503/404 cooldown first, keeping cooled-down ones as last resort
-    now_ts = time.monotonic()
-    fresh = [m for m in all_candidates if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now_ts]
-    cooled = [m for m in all_candidates if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now_ts]
-    candidate_models = fresh + cooled
-
     last_err: Optional[Exception] = None
-    for idx, candidate in enumerate(candidate_models):
+    for candidate in candidates:
+        started_at = time.perf_counter()
         try:
             response = client.models.generate_content(
                 model=candidate,
@@ -313,31 +347,22 @@ def _call_gemini_vision_api(
                 ),
             )
             text = getattr(response, "text", None) or ""
-            _MODEL_COOLDOWN_UNTIL.pop(candidate, None)
+            elapsed = time.perf_counter() - started_at
+            logger.info(
+                "Gemini Vision attempt model=%s duration_seconds=%.2f result=success",
+                candidate,
+                elapsed,
+            )
             return text, candidate
         except Exception as exc:
             last_err = exc
-            err_lower = str(exc).lower()
-            is_retryable_model_err = (
-                "404" in err_lower
-                or "not found" in err_lower
-                or "is not supported" in err_lower
-                or "invalid model" in err_lower
-                or "503" in err_lower
-                or "504" in err_lower
-                or "500" in err_lower
-                or "deadline" in err_lower
-                or "unavailable" in err_lower
-                or "high demand" in err_lower
-                or "overloaded" in err_lower
-                or "timed out" in err_lower
-                or "timeout" in err_lower
+            elapsed = time.perf_counter() - started_at
+            _log_full_exception(
+                "Gemini Vision attempt model=%s duration_seconds=%.2f result=error",
+                candidate,
+                elapsed,
+                api_key=api_key,
             )
-            if is_retryable_model_err and idx < len(candidate_models) - 1:
-                _MODEL_COOLDOWN_UNTIL[candidate] = time.monotonic() + _MODEL_COOLDOWN_SECONDS
-                logger.warning("Gemini model '%s' unavailable (%s); trying compatible Flash model.", candidate, type(exc).__name__)
-                continue
-            raise
 
     assert last_err is not None
     raise last_err
@@ -410,6 +435,7 @@ def inspect_waste_image(
     except Exception as exc:
         err_str = str(exc)
         err_lower = err_str.lower()
+        _log_full_exception("Gemini Vision inspection failed model=%s", model, api_key=api_key)
         if "429" in err_lower or "resource_exhausted" in err_lower or "rate" in err_lower or "quota" in err_lower:
             logger.warning("Gemini Vision rate limit/quota hit: %s", type(exc).__name__)
             res = _make_uncertain_fallback(

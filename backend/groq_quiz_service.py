@@ -235,7 +235,7 @@ def validate_quiz_questions(
     validated: List[Dict[str, Any]] = []
     seen_questions = set()
 
-    for idx, item in enumerate(items):
+    for item in items:
         if not isinstance(item, dict):
             continue
 

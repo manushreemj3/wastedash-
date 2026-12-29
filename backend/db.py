@@ -7,11 +7,13 @@ from datetime import datetime, date, timedelta
 from dotenv import load_dotenv
 import pymongo
 from bson import ObjectId
+from pymongo.errors import DuplicateKeyError
 
 SUSPENSION_VIOLATION_THRESHOLD = 3
-SUSPENSION_DURATION_HOURS = 1
+SUSPENSION_DURATION_MINUTES = 3
 ACTIVE_BOOKING_STATUSES = ("in_progress", "Accepted", "Picked up")
 COMPLETED_BOOKING_STATUSES = ("completed", "Completed")
+MAX_BOOKING_WASTE_TYPES = 3
 
 REWARD_POINTS_COLLECTION = 5
 REWARD_POINTS_PERFECT_BONUS = 10
@@ -27,6 +29,10 @@ class CustomerSuspendedError(Exception):
         self.suspension = suspension or {}
 
 # Load environment variables from .env file
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_ENV_PATH = _ROOT_DIR / ".env"
+if _ENV_PATH.exists():
+    load_dotenv(dotenv_path=_ENV_PATH)
 load_dotenv()
 
 _client = None
@@ -36,6 +42,8 @@ _db_initialized = False
 def get_client():
     global _client
     if _client is None:
+        if _ENV_PATH.exists():
+            load_dotenv(dotenv_path=_ENV_PATH)
         load_dotenv()
         uri = os.getenv("MONGODB_URI")
         if not uri:
@@ -238,8 +246,19 @@ def verify_password(pw, saved):
     except Exception:
         return False
 
+def _migrate_legacy_booking_statuses(database):
+    database.bookings.update_many(
+        {"status": {"$in": ["Accepted", "Picked up"]}},
+        {"$set": {"status": "in_progress"}},
+    )
+
+
 def seed_demo_data(database=None):
     db = database if database is not None else get_db()
+    _migrate_legacy_booking_statuses(db)
+    if (os.getenv("SEED_DEMO_DATA") or "").strip().lower() != "true":
+        return
+
     now = datetime.now()
     today_str = date.today().isoformat()
     tomorrow_str = (date.today() + timedelta(days=1)).isoformat()
@@ -344,7 +363,7 @@ def seed_demo_data(database=None):
         "pickup_slot": "10:00 AM–12:00 PM",
         "address": "Flat 101, Palm Heights, Koramangala, Bangalore",
         "notes": "Flattened cardboard and plastic bottles rinsed",
-        "status": "Accepted",
+        "status": "in_progress",
         "created_at": now_str,
         "updated_at": now_str
     }
@@ -372,6 +391,39 @@ def seed_demo_data(database=None):
         upsert=True
     )
 
+
+def _ensure_active_collector_index(bookings):
+    """Create the unique constraint that limits each collector to one active pickup."""
+    try:
+        bookings.create_index(
+            "collector_id",
+            unique=True,
+            partialFilterExpression={"status": "in_progress"},
+            name="one_active_job_per_collector",
+        )
+    except DuplicateKeyError:
+        try:
+            duplicates = list(bookings.aggregate([
+                {"$match": {"status": "in_progress"}},
+                {
+                    "$group": {
+                        "_id": "$collector_id",
+                        "booking_ids": {"$push": "$id"},
+                        "count": {"$sum": 1},
+                    }
+                },
+                {"$match": {"count": {"$gt": 1}}},
+            ]))
+        except Exception as exc:
+            print(f"[WasteDash DB Error] Could not list active-job duplicates: {exc}")
+        else:
+            print(
+                "[WasteDash DB Error] Cannot create one_active_job_per_collector; "
+                f"existing active-job duplicates: {duplicates}"
+            )
+        raise
+
+
 def init_db(force=False):
     """Initializes MongoDB indexes and seeds initial collections once per process."""
     global _db_initialized
@@ -383,6 +435,8 @@ def init_db(force=False):
         client.admin.command("ping")
 
         # Create indexes
+        _migrate_legacy_booking_statuses(db)
+
         try:
             db.users.create_index("contact", unique=True)
             db.users.create_index("id", unique=True)
@@ -420,9 +474,13 @@ def init_db(force=False):
         except Exception:
             pass
 
-        # Ensure demo accounts and quiz passes exist
+        # This unique index is required for race-safe one-active-job enforcement.
+        _ensure_active_collector_index(db.bookings)
+
+        # Demo records are opt-in; legacy status migration always runs.
         try:
-            seed_demo_data(db)
+            if (os.getenv("SEED_DEMO_DATA") or "").strip().lower() == "true":
+                seed_demo_data(db)
         except Exception:
             pass
         _db_initialized = True
@@ -636,7 +694,55 @@ def submit_customer_quiz_atomic(quiz_id, customer_id, submitted_answers, score, 
     )
     return _format_doc(updated)
 
-def create_booking(customer_id, waste_type, quantity, pickup_date, pickup_slot, address, notes="", now=None):
+def _normalize_booking_waste_items(waste_items, waste_type, quantity):
+    if waste_items is None:
+        items = [{"waste_type": waste_type, "quantity": quantity}]
+    elif isinstance(waste_items, list):
+        items = waste_items
+    else:
+        raise ValueError("Waste items must be provided as a list.")
+
+    if not 1 <= len(items) <= MAX_BOOKING_WASTE_TYPES:
+        raise ValueError(f"A pickup must contain one to {MAX_BOOKING_WASTE_TYPES} waste types.")
+
+    normalized = []
+    seen_types = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Each waste item must include a waste type and quantity.")
+        item_type = str(item.get("waste_type") or "").strip()
+        item_quantity = str(item.get("quantity") or "").strip()
+        if not item_type or not item_quantity:
+            raise ValueError("Each waste item must include a waste type and quantity.")
+        type_key = item_type.casefold()
+        if type_key in seen_types:
+            raise ValueError("A pickup cannot contain the same waste type twice.")
+        seen_types.add(type_key)
+        normalized.append({"waste_type": item_type, "quantity": item_quantity})
+    return normalized
+
+
+def create_booking(
+    customer_id,
+    waste_type,
+    quantity,
+    pickup_date,
+    pickup_slot,
+    address,
+    notes="",
+    now=None,
+    waste_items=None,
+):
+    normalized_waste_items = _normalize_booking_waste_items(waste_items, waste_type, quantity)
+    combined_waste_type = " + ".join(item["waste_type"] for item in normalized_waste_items)
+    combined_quantity = (
+        normalized_waste_items[0]["quantity"]
+        if len(normalized_waste_items) == 1
+        else " + ".join(
+            f"{item['waste_type']}: {item['quantity']}" for item in normalized_waste_items
+        )
+    )
+
     # Backend suspension enforcement (cannot be bypassed by frontend, refresh, or re-login)
     susp_status = get_customer_suspension_status(customer_id, now=now)
     if susp_status.get("is_suspended"):
@@ -653,8 +759,9 @@ def create_booking(customer_id, waste_type, quantity, pickup_date, pickup_slot, 
         "id": bid,
         "customer_id": _normalize_id(customer_id),
         "collector_id": None,
-        "waste_type": waste_type,
-        "quantity": quantity,
+        "waste_type": combined_waste_type,
+        "quantity": combined_quantity,
+        "waste_items": normalized_waste_items,
         "pickup_date": str(pickup_date),
         "pickup_slot": pickup_slot,
         "address": address.strip(),
@@ -720,15 +827,18 @@ def accept_booking(booking_id, collector_id):
     open_clause = {"status": {"$in": ["Open", "open"]}, "collector_id": None}
     query = {"$and": [q, open_clause]} if "$or" in q else {**q, **open_clause}
 
-    res = db.bookings.update_one(
-        query,
-        {"$set": {
-            "status": "in_progress",
-            "collector_id": cid,
-            "accepted_at": now_str,
-            "updated_at": now_str
-        }}
-    )
+    try:
+        res = db.bookings.update_one(
+            query,
+            {"$set": {
+                "status": "in_progress",
+                "collector_id": cid,
+                "accepted_at": now_str,
+                "updated_at": now_str
+            }}
+        )
+    except DuplicateKeyError:
+        return False
     return res.modified_count > 0
 
 def has_pickup_inspection(pickup_id, collector_id=None):
@@ -743,11 +853,89 @@ def has_pickup_inspection(pickup_id, collector_id=None):
         query = pickup_clause
     return db.waste_inspections.find_one(query) is not None
 
+
+MANUAL_CHECK_ERROR_CODES = {"api_error", "rate_limited", "missing_api_key", "invalid_model_response"}
+
+
+def _booking_waste_type_names(booking):
+    items = booking.get("waste_items")
+    if isinstance(items, list) and items:
+        names = [str(item.get("waste_type") or "").strip() for item in items if isinstance(item, dict)]
+        return [name for name in names if name]
+    legacy_types = [part.strip() for part in str(booking.get("waste_type") or "").split("+")]
+    return [name for name in legacy_types if name]
+
+
+def _inspection_matches_waste_type(inspection, booking, waste_type):
+    stored_type = inspection.get("waste_type")
+    if stored_type:
+        return str(stored_type).strip().casefold() == waste_type.casefold()
+
+    booked_types = _booking_waste_type_names(booking)
+    expected_type = str(inspection.get("expected_waste_type") or "").strip()
+    if len(booked_types) == 1:
+        return not expected_type or expected_type.casefold() == waste_type.casefold()
+
+    # Older multi-type inspections stored the combined booking type before inspections
+    # were separated by waste type. Keep those in-progress pickups completable.
+    combined_type = str(booking.get("waste_type") or "").strip()
+    return bool(expected_type and expected_type.casefold() == combined_type.casefold())
+
+
+def _inspection_resolves_waste_type(inspection):
+    result = str(inspection.get("ai_result") or inspection.get("status") or "").lower()
+    if result not in ("confirmed", "not_detected"):
+        return False
+    source = inspection.get("source")
+    if source in (None, "gemini"):
+        return True
+    return (
+        source == "manual"
+        and inspection.get("manual_check") is True
+        and inspection.get("error_code") in MANUAL_CHECK_ERROR_CODES
+    )
+
+
+def _pending_booking_waste_types(booking, inspections, collector_id=None):
+    waste_types = _booking_waste_type_names(booking)
+    if not waste_types:
+        return ["Waste type not specified"]
+    pending = []
+    for waste_type in waste_types:
+        matching = [
+            record
+            for record in inspections
+            if (collector_id is None or str(record.get("collector_id")) == str(collector_id))
+            and _inspection_matches_waste_type(record, booking, waste_type)
+        ]
+        if not matching or not _inspection_resolves_waste_type(matching[0]):
+            pending.append(waste_type)
+    return pending
+
+
+def get_pending_waste_types(booking_id, collector_id=None):
+    """Return each booked waste type without an eligible Gemini or manual-check result."""
+    if booking_id is None:
+        return []
+    db = get_db()
+    query = _id_query(booking_id)
+    booking = db.bookings.find_one(query)
+    if not booking:
+        return []
+    pickup_clause = {"$or": [_user_field_query("pickup_id", booking_id), _user_field_query("booking_id", booking_id)]}
+    inspections = list(
+        db.waste_inspections.find(pickup_clause).sort(
+            [("timestamp", pymongo.DESCENDING), ("created_at", pymongo.DESCENDING)]
+        )
+    )
+    return _pending_booking_waste_types(booking, inspections, collector_id)
+
+
 def complete_booking(booking_id, collector_id):
     """
     Explicit, atomic backend pickup completion:
     - Only the assigned collector can complete an active ('in_progress') pickup.
-    - Requires at least one AI waste inspection submitted by this collector for the pickup.
+    - Requires an eligible inspection result for every booked waste type.
     - Prevents accidental or duplicate completion.
     - Awards/deducts customer reward points atomically once upon completion.
     Returns True if transitioned to 'completed', False otherwise.
@@ -756,13 +944,21 @@ def complete_booking(booking_id, collector_id):
         return False
     cid = _normalize_id(collector_id)
 
-    # Backend requirement: collector MUST run AI vision inspection before completing a pickup
-    if not has_pickup_inspection(booking_id, cid):
+    db = get_db()
+    q = _id_query(booking_id)
+    booking = db.bookings.find_one(q)
+    if not booking or str(booking.get("collector_id")) != str(cid):
+        return False
+    pickup_clause = {"$or": [_user_field_query("pickup_id", booking_id), _user_field_query("booking_id", booking_id)]}
+    inspections = list(
+        db.waste_inspections.find(pickup_clause).sort(
+            [("timestamp", pymongo.DESCENDING), ("created_at", pymongo.DESCENDING)]
+        )
+    )
+    if _pending_booking_waste_types(booking, inspections, cid):
         return False
 
     now_str = datetime.now().isoformat(timespec="seconds")
-    db = get_db()
-    q = _id_query(booking_id)
     active_clause = {"collector_id": cid, "status": {"$in": list(ACTIVE_BOOKING_STATUSES)}}
     query = {"$and": [q, active_clause]} if "$or" in q else {**q, **active_clause}
 
@@ -788,19 +984,26 @@ def complete_booking(booking_id, collector_id):
         return True
     return False
 
-def update_booking_status(booking_id, new_status):
-    """Update status for non-collector actions (e.g. customer cancelling an Open booking)."""
+def update_booking_status(booking_id, new_status, customer_id):
+    """Atomically cancel a customer's Open booking; return whether it was still cancellable."""
     if str(new_status).lower() == "open":
         raise ValueError("Accepted/in-progress pickups cannot be rejected or returned to Open.")
+    if booking_id is None or customer_id is None:
+        return False
     now_str = datetime.now().isoformat(timespec="seconds")
     db = get_db()
-    db.bookings.update_one(
-        _id_query(booking_id),
+    res = db.bookings.update_one(
+        {"$and": [
+            _id_query(booking_id),
+            {"customer_id": _normalize_id(customer_id)},
+            {"status": "Open"},
+        ]},
         {"$set": {
             "status": new_status,
             "updated_at": now_str
         }}
     )
+    return res.modified_count > 0
 
 def get_booking_by_id(booking_id):
     if booking_id is None:
@@ -832,6 +1035,46 @@ def delete_waste_inspection_by_id(inspection_id):
     db = get_db()
     res = db.waste_inspections.delete_one({"inspection_id": str(inspection_id)})
     return res.deleted_count > 0
+
+
+def resolve_waste_inspection_manual_check(
+    inspection_id,
+    status,
+    violation_category,
+    anomaly_description,
+    explanation,
+    timestamp,
+):
+    """Resolve an uncertain inspection only when Gemini failed and a collector checked it manually."""
+    if status not in ("confirmed", "not_detected"):
+        return None
+    db = get_db()
+    res = db.waste_inspections.update_one(
+        {
+            "inspection_id": str(inspection_id),
+            "source": "fallback",
+            "ai_result": "uncertain",
+            "error_code": {"$in": sorted(MANUAL_CHECK_ERROR_CODES)},
+        },
+        {
+            "$set": {
+                "ai_result": status,
+                "status": status,
+                "category": violation_category,
+                "violation_category": violation_category,
+                "anomaly_description": anomaly_description,
+                "explanation": explanation,
+                "source": "manual",
+                "manual_check": True,
+                "timestamp": timestamp,
+                "updated_at": timestamp,
+            }
+        },
+    )
+    if res.modified_count == 0:
+        return None
+    return _format_doc(db.waste_inspections.find_one({"inspection_id": str(inspection_id)}))
+
 
 def create_waste_inspection(inspection_doc):
     """Persist a Gemini Vision waste inspection record in MongoDB (preserves full history)."""
@@ -960,7 +1203,7 @@ def record_confirmed_pickup_violation(
         },
     )
 
-    # Evaluate automatic 1-hour suspension at 3 distinct pickup violations (no duplicate suspensions)
+    # Evaluate automatic 3-minute suspension at 3 distinct pickup violations (no duplicate suspensions)
     try:
         event_dt = datetime.fromisoformat(str(timestamp))
     except Exception:
@@ -1093,7 +1336,7 @@ def get_customer_suspension_status(customer_id, now=None):
 
 def evaluate_and_apply_customer_suspension(customer_id, now=None):
     """
-    Flag and suspend a customer for exactly 14 days once they accumulate
+    Flag and suspend a customer for exactly 3 minutes once they accumulate
     confirmed anomalies across 3 distinct unactioned pickups.
     Prevents duplicate suspensions while an active suspension already exists.
     """
@@ -1124,12 +1367,12 @@ def evaluate_and_apply_customer_suspension(customer_id, now=None):
     if len(distinct_unactioned_pids) < SUSPENSION_VIOLATION_THRESHOLD:
         return current
 
-    # 4. Trigger 1-hour suspension
+    # 4. Trigger 3-minute suspension
     started_at = now_dt.isoformat(timespec="seconds")
-    expires_at = (now_dt + timedelta(hours=SUSPENSION_DURATION_HOURS)).isoformat(timespec="seconds")
+    expires_at = (now_dt + timedelta(minutes=SUSPENSION_DURATION_MINUTES)).isoformat(timespec="seconds")
     suspension_id = str(uuid.uuid4())
     reason = (
-        f"Automatic {SUSPENSION_DURATION_HOURS}-hour suspension: confirmed waste segregation "
+        f"Automatic {SUSPENSION_DURATION_MINUTES}-minute suspension: confirmed waste segregation "
         f"anomalies detected across {len(distinct_unactioned_pids)} distinct pickups "
         f"(Pickups: {', '.join(f'#{p}' for p in distinct_unactioned_pids)})."
     )
@@ -1203,14 +1446,37 @@ def _pickup_has_confirmed_violation(db, customer_id, pickup_id):
 
 
 def _pickup_is_verified_perfect(db, customer_id, pickup_id, has_violation):
-    """Return True if pickup has no confirmed violation and at least one verified clean (not_detected) inspection."""
+    """Return True only when every booked type has a resolved not_detected result."""
     if has_violation:
         return False
     pid = _normalize_id(pickup_id)
+    booking = db.bookings.find_one(_id_query(pid))
+    if not booking:
+        return False
+    waste_types = _booking_waste_type_names(booking)
+    if not waste_types:
+        return False
     pickup_clause = {"$or": [_user_field_query("pickup_id", pid), _user_field_query("booking_id", pid)]}
-    return db.waste_inspections.find_one(
-        {"$and": [pickup_clause, {"$or": [{"ai_result": "not_detected"}, {"status": "not_detected"}]}]}
-    ) is not None
+    inspections = list(
+        db.waste_inspections.find(pickup_clause).sort(
+            [("timestamp", pymongo.DESCENDING), ("created_at", pymongo.DESCENDING)]
+        )
+    )
+    for waste_type in waste_types:
+        matching = [
+            record
+            for record in inspections
+            if str(record.get("collector_id")) == str(booking.get("collector_id"))
+            and _inspection_matches_waste_type(record, booking, waste_type)
+        ]
+        latest = matching[0] if matching else None
+        if (
+            latest is None
+            or str(latest.get("ai_result") or latest.get("status") or "").lower() != "not_detected"
+            or not _inspection_resolves_waste_type(latest)
+        ):
+            return False
+    return True
 
 
 def process_pickup_rewards(pickup_id, customer_id, timestamp=None):

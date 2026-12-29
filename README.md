@@ -30,13 +30,13 @@ Built with **Python** and **Streamlit**.
 - Dedicated auth portal with **Log In** and **Create New Account** tabs.
 - Fixed role registration: choose **Get My Waste Collected** (Customer) or **Collect Waste and Earn** (Collector Partner). Roles are permanently fixed per account to prevent accidental cross-role contamination.
 - Secure PBKDF2-HMAC-SHA256 password hashing with unique salt generation.
-- **One-Click Demo Accounts:**
+- **Optional Demo Accounts** (seed with `SEED_DEMO_DATA=true`):
   - Customer: `rahul@wastedash.in` (Password: `wastedash123`)
   - Collector: `priya@wastedash.in` (Password: `wastedash123`)
 
 ### 4. Mandatory Waste Segregation Tutorial & Quiz
 - Non-skippable visual first-time onboarding guide explaining proper segregation rules and precautions.
-- 3-Question interactive quiz evaluating practical waste sorting scenarios. Doorstep pickup booking is locked until a passing score (≥ 2/3) is achieved.
+- 5-question interactive quiz evaluating practical waste sorting scenarios. Doorstep pickup booking is locked until at least 4/5 answers are correct.
 - Instant score calculation, detailed explanations, and review feedback.
 - Certification records stored persistently in MongoDB.
 
@@ -49,6 +49,7 @@ Built with **Python** and **Streamlit**.
   4. Complete doorstep address with optional gate/access instructions.
 - **Live Status Tracker:** 4-stage visual timeline tracker (Requested -> Collector Assigned -> Collected -> Recycled).
 - Booking history and request cancellation for open bookings.
+- Three confirmed violations across distinct pickups trigger a 3-minute booking suspension; access restores automatically at expiry.
 
 ### 6. Collector Partner Hub
 - Operational duty toggle: **ONLINE & READY** vs **OFFLINE**.
@@ -69,15 +70,38 @@ Built with **Python** and **Streamlit**.
 - **Vector Graphics:** Custom SVGs for retina crispness
 
 ```
-wastedash/
+EcoGo_Streamlit/
 ├── .streamlit/
-│   └── config.toml      # Theme tokens (Forest Green, Mint, Sans-Serif font)
-├── .env                 # MongoDB connection credentials & cluster URI
-├── app.py               # Main application router and view controllers
-├── db.py                # MongoDB collections, schema indexing, and demo seeds
-├── styles.py            # CSS design system, typography, and SVG illustrations
-├── requirements.txt     # Python dependencies (Streamlit, PyMongo, Python-Dotenv, Certifi)
-└── README.md            # Documentation and setup instructions
+│   └── config.toml           # Theme tokens (Forest Green, Slate canvas, sans-serif font)
+├── .env                      # MongoDB credentials & API keys (Groq, Gemini)
+├── app.py                    # Root entrypoint forwarder (delegates to frontend/app.py)
+├── frontend/                 # Client UI & View Controllers
+│   ├── app.py                # Main Streamlit application and view routers
+│   ├── styles.py             # Professional SaaS CSS design system & SVG icons
+│   ├── gps_ui.py             # Live Leaflet GPS map tracking component
+│   └── navigation_utils.py   # Turn-by-turn navigation & Google Maps link helpers
+├── backend/                  # Server-side Business Logic & Data Persistence
+│   ├── db.py                 # MongoDB Atlas schemas, models, and transactions
+│   ├── quiz_service.py       # Segregation quiz state, scoring, and history
+│   ├── groq_quiz_service.py  # Groq LLM dynamic question generation & fallback bank
+│   ├── inspection_service.py # Gemini Vision AI waste analysis & rewards ledger
+│   ├── gemini_vision_service.py # Google Gemini Vision API connector
+│   └── api/                  # FastAPI microservice for real-time GPS telemetry
+│       ├── main.py           # FastAPI app instance and CORS setup
+│       ├── auth.py           # Signed session tokens & collector auth
+│       ├── database.py       # Standalone MongoDB client with TTL indexing
+│       ├── gps_service.py    # Geolocation updates & proximity queries
+│       ├── schemas.py        # Pydantic data validation schemas
+│       └── routes/           # Endpoint route handlers (auth, gps)
+├── tests/                    # Comprehensive Test Suites
+│   ├── test_ai_quiz.py       # Quiz generation & scoring tests
+│   ├── test_waste_inspection.py # Gemini Vision segregation inspection tests
+│   ├── test_rewards.py       # Customer compliance & penalty tests
+│   ├── test_navigation.py    # Directions URL formatting tests
+│   ├── test_collector_flow.py # Collector booking lifecycle tests
+│   └── test_gps_api.py       # FastAPI GPS endpoint tests (in backend/api)
+├── requirements.txt          # Python dependencies
+└── README.md                 # Documentation and architecture guide
 ```
 
 ---
@@ -102,18 +126,44 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+### Optional Demo Data
+
+Demo accounts, quiz passes, and sample bookings are disabled by default. To seed
+them, set `SEED_DEMO_DATA=true` in `.env` before starting the app. Existing
+legacy booking statuses are migrated independently of this setting.
+
 ### 3. Launch WasteDash
 
+You can run either from the project root or directly from the `frontend/` folder:
+
 ```bash
+# Option A: Root forwarder
 streamlit run app.py
+
+# Option B: Direct frontend entrypoint
+streamlit run frontend/app.py
 ```
 
 The app will open automatically in your browser at `http://localhost:8501`.
+
+Live GPS starts its bundled FastAPI service automatically when the app uses the
+default local GPS URL. To host that service separately, set `GPS_API_BASE_URL`
+and start it with `python -m uvicorn api.main:app --app-dir backend --host 127.0.0.1 --port 8001`.
+
+### 4. Run Test Suite
+
+```bash
+# Run all unit tests
+python -m unittest discover tests
+
+# Run GPS API tests
+python -m unittest backend/api/test_gps_api.py
+```
 
 ---
 
 ## Security & Data Integrity
 
-- Passwords are encrypted with standard PBKDF2-HMAC-SHA256 with 100,000 iterations.
-- Concurrency race conditions are handled via atomic SQL updates (`WHERE id=? AND status='Open'`).
+- Passwords are hashed with standard PBKDF2-HMAC-SHA256 with 100,000 iterations.
+- Concurrency race conditions are handled via atomic MongoDB updates (`find_one_and_update` / status checks).
 - Role permissions are validated per view: customers cannot accept jobs, and collectors only see open jobs when toggled online.
