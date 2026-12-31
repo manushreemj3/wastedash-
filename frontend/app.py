@@ -1,11 +1,13 @@
+import base64
 import html
 import io
 import json
 import sys
 from pathlib import Path
 
-# Ensure project root, backend, and frontend directories are on sys.path
-_ROOT_DIR = Path(__file__).resolve().parent.parent
+# Ensure project root, backend, and frontend directories are on sys.path.
+_APP_DIR = Path(__file__).resolve().parent
+_ROOT_DIR = _APP_DIR if (_APP_DIR / "backend").is_dir() else _APP_DIR.parent
 _BACKEND_DIR = _ROOT_DIR / "backend"
 _FRONTEND_DIR = _ROOT_DIR / "frontend"
 
@@ -48,6 +50,37 @@ def render_html(html_str):
     lines = [line.strip() for line in html_str.splitlines() if line.strip()]
     clean_html = "\n".join(lines)
     st.markdown(clean_html, unsafe_allow_html=True)
+
+
+def _truck_data_uri():
+    truck_asset = _ROOT_DIR / "wastedash_truck.svg"
+    if not truck_asset.is_file():
+        raise FileNotFoundError(f"WasteDash truck SVG not found: {truck_asset}")
+    truck_base64 = base64.b64encode(truck_asset.read_bytes()).decode("ascii")
+    return f"data:image/svg+xml;base64,{truck_base64}"
+
+
+def render_hero(username):
+    truck_uri = _truck_data_uri()
+    escaped_username = html.escape(str(username))
+    render_html(f"""
+    <div class="customer-side-panel hero-panel">
+        <div>
+            <h1>Waste, sorted.<br>World, better.</h1>
+            <p>Hi {escaped_username}, book your next doorstep pickup.</p>
+        </div>
+        <img class="customer-dashboard-truck" src="{truck_uri}" alt="WasteDash collection truck">
+    </div>
+    """)
+
+
+def render_stats(stats):
+    cards = "\n".join(
+        f'<div class="customer-stat-card"><span>{html.escape(str(label))}</span>'
+        f'<strong>{html.escape(str(value))}</strong></div>'
+        for label, value in stats
+    )
+    render_html(f'<div class="customer-stat-grid">{cards}</div>')
 
 
 def _format_booking_waste_items(booking):
@@ -203,18 +236,73 @@ def is_quiz_passed(u):
         st.session_state.quiz_completed = True
     return passed
 
+
+def _inspection_camera_open_key(bid, type_key):
+    return f"insp_camera_open_{bid}_{type_key}"
+
+
+def _close_collector_camera():
+    owner = st.session_state.get("collector_camera_owner")
+    if isinstance(owner, tuple) and len(owner) == 2:
+        bid, type_key = owner
+        st.session_state[_inspection_camera_open_key(bid, type_key)] = False
+        nonce_key = f"insp_camera_nonce_{bid}_{type_key}"
+        st.session_state[nonce_key] = st.session_state.get(nonce_key, 0) + 1
+    st.session_state["collector_camera_owner"] = None
+
+
+def _open_collector_camera(bid, type_key):
+    _close_collector_camera()
+    st.session_state[_inspection_camera_open_key(bid, type_key)] = True
+    st.session_state["collector_camera_owner"] = (str(bid), type_key)
+
+
+def _sync_collector_camera_page(page_name):
+    previous_page = st.session_state.get("collector_camera_page")
+    if previous_page is not None and previous_page != page_name:
+        _close_collector_camera()
+    st.session_state["collector_camera_page"] = page_name
+
+
 def navigate_to(page_name):
+    if st.session_state.get("current_page") != page_name:
+        _close_collector_camera()
     st.session_state.current_page = page_name
     st.rerun()
 
 
-def _select_dashboard_module(state_key, module_name):
-    """Update dashboard navigation before Streamlit's single click rerun."""
-    st.session_state[state_key] = module_name
+_CUSTOMER_PAGE_BY_TAB = {
+    "bookings": "CustomerBookings",
+    "schedule": "CustomerSchedule",
+    "rewards": "CustomerRewards",
+    "violations": "CustomerViolations",
+}
+_CUSTOMER_TAB_BY_PAGE = {
+    page_name: tab_name for tab_name, page_name in _CUSTOMER_PAGE_BY_TAB.items()
+}
+_CUSTOMER_HOME_PAGE = "CustomerHome"
+_CUSTOMER_TAB_BY_PAGE[_CUSTOMER_HOME_PAGE] = "bookings"
+_COLLECTOR_PAGE_BY_TAB = {
+    "open": "CollectorOpen",
+    "active": "CollectorActive",
+    "completed": "CollectorCompleted",
+    "inspections": "CollectorInspections",
+}
+_COLLECTOR_TAB_BY_PAGE = {
+    page_name: tab_name for tab_name, page_name in _COLLECTOR_PAGE_BY_TAB.items()
+}
+_CUSTOMER_DASHBOARD_PAGES = {
+    "CustomerDashboard",
+    _CUSTOMER_HOME_PAGE,
+    *_CUSTOMER_PAGE_BY_TAB.values(),
+}
+_COLLECTOR_DASHBOARD_PAGES = {"CollectorDashboard", *_COLLECTOR_PAGE_BY_TAB.values()}
 
 
 def _set_page(page_name):
     """Navigate in a button callback, before Streamlit begins its rerun."""
+    if st.session_state.get("current_page") != page_name:
+        _close_collector_camera()
     st.session_state.current_page = page_name
 
 
@@ -264,6 +352,7 @@ def _clear_quiz_ui_state():
 
 
 def logout():
+    _close_collector_camera()
     st.session_state.user_id = None
     st.session_state.auth_cookie_checked = True
     st.session_state.auth_cookie_logout_blocked = True
@@ -274,9 +363,9 @@ def logout():
     gps_ui.clear_gps_session_state()
     st.session_state.pop("collector_inspection_photos", None)
     st.session_state.pop("collector_inspection_results", None)
-    st.session_state.pop("cust_active_tab", None)
     st.session_state.pop("booking_form_nonce", None)
-    st.session_state.pop("coll_active_tab", None)
+    st.session_state.pop("segregation_notice_dismissed", None)
+    st.session_state.pop("segregation_notice_scope", None)
     st.session_state.auth_role = None
     st.session_state.toast_msg = "You have been logged out"
     st.rerun()
@@ -285,52 +374,122 @@ def logout():
 # Top Navigation Bar (Header)
 # -----------------------------------------------------------------------------
 def render_navbar():
-    nav_col1, nav_col2 = st.columns([1.3, 1.7], vertical_alignment="center")
+    is_collector = bool(user and is_collector_user(user))
+    quiz_passed = bool(user and is_quiz_passed(user))
+    if is_collector and quiz_passed:
+        return
 
-    with nav_col1:
-        render_html(f"""
-        <div style="display: flex; align-items: center; gap: 10px; padding: 2px 0;">
-            {styles.SVG_LOGO.strip()}
-            <div>
-                <div style="font-family: 'Inter', sans-serif; font-size: 1.35rem; font-weight: 700; letter-spacing: -0.025em; line-height: 1.1; color: #0F172A;">WasteDash</div>
-                <div style="font-size: 0.68rem; color: #64748B; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;">Waste, sorted. World, better.</div>
-            </div>
-        </div>
-        """)
+    current_page = st.session_state.get("current_page", "Landing")
+    if (
+        user is not None
+        and not is_collector
+        and quiz_passed
+        and (
+            current_page in {"Landing", "Auth", "CustomerDashboard"}
+            or current_page in _COLLECTOR_DASHBOARD_PAGES
+        )
+    ):
+        current_page = _CUSTOMER_HOME_PAGE
+    active_customer_tab = _CUSTOMER_TAB_BY_PAGE.get(current_page, "bookings")
 
-    with nav_col2:
-        if user is None:
-            # Public navigation
-            _, b1, b2 = st.columns([0.6, 1.1, 1.6])
-            with b1:
-                st.button("Home", key="nav_home", use_container_width=True, on_click=_set_page, args=("Landing",))
-            with b2:
-                st.button("Log In / Register", key="nav_auth", type="primary", use_container_width=True, on_click=_open_auth_page)
-        else:
-            # Logged-in navigation: strictly own dashboard + Logout. Mode switching is removed.
-            is_collector = is_collector_user(user)
-            quiz_passed = is_quiz_passed(user)
+    with st.container(key="wastedash_nav"):
+        nav_brand, nav_links = st.columns([0.75, 2.8], vertical_alignment="center")
+        with nav_brand:
+            render_html('<div class="wastedash-brand">WasteDash</div>')
 
-            _, b1, b2 = st.columns([0.6, 1.7, 1.0])
-            with b1:
-                if is_collector:
-                    if quiz_passed:
-                        is_hub_active = st.session_state.get("current_page") == "CollectorDashboard"
-                        st.button("Partner Hub", key="nav_hub", type="primary" if is_hub_active else "secondary", use_container_width=True, on_click=_set_page, args=("CollectorDashboard",))
-                    else:
-                        st.button("Mandatory Quiz", key="nav_collector_quiz", type="primary", use_container_width=True, on_click=_set_page, args=("Tutorial",))
-                else:
-                    if quiz_passed:
-                        is_bookings_active = st.session_state.get("current_page") == "CustomerDashboard"
-                        st.button("My Bookings", key="nav_bookings", type="primary" if is_bookings_active else "secondary", use_container_width=True, on_click=_set_page, args=("CustomerDashboard",))
-                    else:
-                        st.button("Mandatory Quiz", key="nav_customer_quiz", type="primary", use_container_width=True, on_click=_set_page, args=("Tutorial",))
-
-            with b2:
-                if st.button("Logout", key="nav_logout", use_container_width=True):
-                    logout()
-
-    render_html("<hr style='margin: 0.8rem 0 1.8rem 0; border: none; border-top: 1px solid #E6ECE8;'>")
+        with nav_links:
+            if user is None:
+                home_col, auth_col = st.columns([1, 1.5], vertical_alignment="center")
+                with home_col:
+                    st.button(
+                        "Home",
+                        key="nav_home",
+                        type="primary" if st.session_state.get("current_page") == "Landing" else "secondary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=("Landing",),
+                    )
+                with auth_col:
+                    st.button(
+                        "Log In / Register",
+                        key="nav_auth",
+                        type="secondary",
+                        use_container_width=True,
+                        on_click=_open_auth_page,
+                    )
+            elif is_collector:
+                quiz_col, logout_col = st.columns([1.5, 0.8], vertical_alignment="center")
+                with quiz_col:
+                    st.button(
+                        "Mandatory Quiz",
+                        key="nav_collector_quiz",
+                        type="primary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=("Tutorial",),
+                    )
+                with logout_col:
+                    if st.button("Logout", key="nav_logout", use_container_width=True):
+                        logout()
+            elif quiz_passed:
+                customer_nav_labels = ("Home", "Book", "Rewards", "Violations", "Logout")
+                nav_columns = st.columns(
+                    [len(label) + 4 for label in customer_nav_labels],
+                    vertical_alignment="center",
+                )
+                with nav_columns[0]:
+                    st.button(
+                        "Home",
+                        key="nav_home",
+                        type="primary" if active_customer_tab == "bookings" else "secondary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=(_CUSTOMER_HOME_PAGE,),
+                    )
+                with nav_columns[1]:
+                    st.button(
+                        "Book",
+                        key="nav_customer_book",
+                        type="primary" if active_customer_tab == "schedule" else "secondary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=(_CUSTOMER_PAGE_BY_TAB["schedule"],),
+                    )
+                with nav_columns[2]:
+                    st.button(
+                        "Rewards",
+                        key="nav_rewards",
+                        type="primary" if active_customer_tab == "rewards" else "secondary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=(_CUSTOMER_PAGE_BY_TAB["rewards"],),
+                    )
+                with nav_columns[3]:
+                    st.button(
+                        "Violations",
+                        key="nav_violations",
+                        type="primary" if active_customer_tab == "violations" else "secondary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=(_CUSTOMER_PAGE_BY_TAB["violations"],),
+                    )
+                with nav_columns[4]:
+                    if st.button("Logout", key="nav_logout", use_container_width=True):
+                        logout()
+            else:
+                quiz_col, logout_col = st.columns([1.5, 0.8], vertical_alignment="center")
+                with quiz_col:
+                    st.button(
+                        "Mandatory Quiz",
+                        key="nav_customer_quiz",
+                        type="primary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=("Tutorial",),
+                    )
+                with logout_col:
+                    if st.button("Logout", key="nav_logout", use_container_width=True):
+                        logout()
 
 render_navbar()
 
@@ -655,11 +814,7 @@ def render_auth_page():
         _, role_col1, role_col2, _ = st.columns([0.12, 0.38, 0.38, 0.12], gap="medium")
         with role_col1:
             render_html("""
-            <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-top: 4px solid #2D6A4F;
-                        border-radius: 10px; padding: 1.4rem 1.4rem 1rem 1.4rem;
-                        box-shadow: 0 1px 3px rgba(0,0,0,0.05); text-align: center;
-                        min-height: 170px; display: flex; flex-direction: column; justify-content: flex-start;
-                        margin-bottom: 0.6rem;">
+            <div class="role-selection-card role-selection-card-customer">
                 <span class="role-badge role-badge-customer" style="display:inline-block; margin-bottom: 0.65rem;">HOUSEHOLD / RESIDENT</span>
                 <h3 style="color: #16382B; margin: 0 0 0.45rem 0; font-size: 1.3rem;">Customer</h3>
                 <p style="color: #52796F; font-size: 0.875rem; line-height: 1.55; margin: 0;">
@@ -671,11 +826,7 @@ def render_auth_page():
 
         with role_col2:
             render_html("""
-            <div style="background:#FFFFFF; border:1px solid #E2E8F0; border-top: 4px solid #1565C0;
-                        border-radius: 10px; padding: 1.4rem 1.4rem 1rem 1.4rem;
-                        box-shadow: 0 1px 3px rgba(0,0,0,0.05); text-align: center;
-                        min-height: 170px; display: flex; flex-direction: column; justify-content: flex-start;
-                        margin-bottom: 0.6rem;">
+            <div class="role-selection-card role-selection-card-collector">
                 <span class="role-badge role-badge-collector" style="display:inline-block; margin-bottom: 0.65rem;">COLLECTION PARTNER</span>
                 <h3 style="color: #16382B; margin: 0 0 0.45rem 0; font-size: 1.3rem;">Collector</h3>
                 <p style="color: #52796F; font-size: 0.875rem; line-height: 1.55; margin: 0;">
@@ -1259,7 +1410,6 @@ def _render_collector_quiz():
 # PAGE 4: Customer Dashboard & Pickup Booking
 # -----------------------------------------------------------------------------
 def render_customer_dashboard():
-    # Role & Quiz Guards
     if is_collector_user(user):
         navigate_to("CollectorDashboard")
         return
@@ -1268,6 +1418,22 @@ def render_customer_dashboard():
         st.session_state.toast_msg = "Please complete the mandatory quiz first"
         navigate_to("Tutorial")
         return
+
+    with st.container(key="customer_dashboard_layout"):
+        sidebar_col, content_col = st.columns([35, 65], gap="large")
+        with sidebar_col:
+            render_hero(user["name"].split()[0])
+        with content_col:
+            with st.container(key="customer_dashboard_scroll"):
+                _render_customer_dashboard_content()
+
+
+def _render_customer_dashboard_content():
+    current_page = st.session_state.current_page
+    active_tab = _CUSTOMER_TAB_BY_PAGE.get(current_page)
+    if active_tab is None:
+        active_tab = "bookings"
+        st.session_state.current_page = _CUSTOMER_HOME_PAGE
 
     # Live MongoDB compliance, suspension & rewards summary
     compliance = inspection_service.get_customer_compliance_overview(user["id"])
@@ -1279,12 +1445,22 @@ def render_customer_dashboard():
     customer_violations = compliance["violations"]
     points_balance = int(rewards["points_balance"])
     perfect_count = int(rewards["perfect_collections_count"])
+    notice_scope = (str(user["id"]), violation_count)
+    if st.session_state.get("segregation_notice_scope") != notice_scope:
+        st.session_state["segregation_notice_scope"] = notice_scope
+        st.session_state["segregation_notice_dismissed"] = False
 
-    # Welcome Header & Metrics
-    first_name = user["name"].split()[0]
     my_bookings = db.get_bookings_for_customer(user["id"])
     active_bookings = [b for b in my_bookings if b["status"] in ("Open", "open") or b["status"] in db.ACTIVE_BOOKING_STATUSES]
     completed_bookings = [b for b in my_bookings if b["status"] in db.COMPLETED_BOOKING_STATUSES]
+
+    render_stats([
+        ("Pickups", len(my_bookings)),
+        ("Active Jobs", len(active_bookings)),
+        ("Diverted", f"{len(completed_bookings) * 5} kg"),
+        ("Points", points_balance),
+        ("Violations", f"{violation_count}/{violation_threshold}"),
+    ])
 
     if is_suspended:
         exp_str = html.escape(str(suspension_status.get("expires_at") or ""))
@@ -1309,104 +1485,32 @@ def render_customer_dashboard():
             </div>
         </div>
         """)
-    elif violation_count > 0:
-        render_html(f"""
-        <div style="background: #FFF8E1; border: 1px solid #FFD54F; border-radius: 16px; padding: 1rem 1.35rem; margin-bottom: 1.3rem; color: #6D4C00; font-size: 0.9rem;">
-            <b>Segregation Notice:</b> You have <b>{violation_count} of {violation_threshold}</b> confirmed segregation violation(s) on distinct pickups.
-            Reaching {violation_threshold} distinct pickups triggers an automatic 3-minute booking suspension. Review details in the <b>Violations &amp; Status</b> tab.
-        </div>
-        """)
+    elif violation_count > 0 and not st.session_state.get("segregation_notice_dismissed", False):
+        with st.container(key="segregation_notice"):
+            st.markdown(
+                f"**Segregation Notice:** You have **{violation_count} of {violation_threshold}** "
+                "confirmed segregation violation(s) on distinct pickups. "
+                f"Reaching {violation_threshold} distinct pickups triggers an automatic 3-minute "
+                "booking suspension. Review details on the **Violations** page."
+            )
+            if st.button("✕", key="dismiss_segregation_notice", help="Dismiss notice"):
+                st.session_state["segregation_notice_dismissed"] = True
+                st.rerun()
 
-    render_html(f"""
-    <div style="background: #0F291E; border-radius: 12px; padding: 1.75rem 2rem; color: white; margin-bottom: 1.5rem; border: 1px solid #1E3D30; box-shadow: 0 1px 3px rgba(0,0,0,0.06);">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
-            <div>
-                <span class="role-badge role-badge-customer" style="margin-bottom: 0.5rem;">CUSTOMER ACCOUNT</span>
-                <h1 style="color: white; margin: 0.25rem 0 0.4rem 0; font-size: clamp(1.6rem, 2.8vw, 2.1rem); font-weight: 700; letter-spacing: -0.02em;">My Bookings · {first_name}</h1>
-                <p style="color: #CBD5E1; font-size: 0.925rem; margin: 0; max-width: 580px;">
-                    Track active waste collections, schedule a new pickup, and view segregation compliance.
-                </p>
-            </div>
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.1rem; text-align: center; border: 1px solid rgba(255,255,255,0.14);">
-                    <div style="font-size: 1.5rem; font-weight: 700; color: #FFFFFF; font-family: 'Inter', sans-serif;">{len(my_bookings)}</div>
-                    <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Total Pickups</div>
-                </div>
-                <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.1rem; text-align: center; border: 1px solid rgba(255,255,255,0.14);">
-                    <div style="font-size: 1.5rem; font-weight: 700; color: #4ADE80; font-family: 'Inter', sans-serif;">{len(active_bookings)}</div>
-                    <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Active Jobs</div>
-                </div>
-                <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.1rem; text-align: center; border: 1px solid rgba(255,255,255,0.14);">
-                    <div style="font-size: 1.5rem; font-weight: 700; color: #86EFAC; font-family: 'Inter', sans-serif;">{len(completed_bookings) * 5} kg</div>
-                    <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Waste Diverted</div>
-                </div>
-                <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.1rem; text-align: center; border: 1px solid rgba(255,255,255,0.14);">
-                    <div style="font-size: 1.5rem; font-weight: 700; color: #FCD34D; font-family: 'Inter', sans-serif;">{points_balance}</div>
-                    <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Reward Points</div>
-                </div>
-                <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.1rem; text-align: center; border: 1px solid rgba(255,255,255,0.14);">
-                    <div style="font-size: 1.5rem; font-weight: 700; color: {'#FCA5A5' if violation_count > 0 else '#86EFAC'}; font-family: 'Inter', sans-serif;">{violation_count}/{violation_threshold}</div>
-                    <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Violations</div>
-                </div>
-            </div>
-        </div>
-    </div>
-    """)
-
-    # Stateful 4-tab navigation so submitting a booking programmatically switches to "My Bookings & Live Tracking"
-    if "cust_active_tab" not in st.session_state:
-        st.session_state.cust_active_tab = "bookings"
+    # Keep the existing booking form nonce independent of page navigation.
     if "booking_form_nonce" not in st.session_state:
         st.session_state.booking_form_nonce = 0
-
-    active_tab = st.session_state.cust_active_tab
-    tcol1, tcol2, tcol3, tcol4 = st.columns(4)
-    with tcol1:
-        st.button(
-            f"My Bookings ({len(my_bookings)})",
-            key="cust_nav_bookings",
-            type="primary" if active_tab == "bookings" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("cust_active_tab", "bookings"),
-        )
-    with tcol2:
-        st.button(
-            "Schedule a New Pickup",
-            key="cust_nav_schedule",
-            type="primary" if active_tab == "schedule" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("cust_active_tab", "schedule"),
-        )
-    with tcol3:
-        st.button(
-            f"My Rewards ({points_balance} pts)",
-            key="cust_nav_rewards",
-            type="primary" if active_tab == "rewards" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("cust_active_tab", "rewards"),
-        )
-    with tcol4:
-        st.button(
-            f"Violations & Status ({violation_count})",
-            key="cust_nav_violations",
-            type="primary" if active_tab == "violations" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("cust_active_tab", "violations"),
-        )
 
     render_html("<div style='height: 1rem;'></div>")
 
     if active_tab == "bookings":
+        st.markdown("### My Bookings")
         if not my_bookings:
             render_html("""
             <div class="eco-card" style="text-align: center; padding: 3rem 2rem;">
                 <h3 style="color: #16382B;">No Bookings Scheduled Yet</h3>
                 <p style="color: #52796F; max-width: 440px; margin: 0 auto 1.5rem auto;">
-                    You have not scheduled any waste collections yet. Keep your home clutter-free by booking your first pickup in the "Schedule a New Pickup" tab.
+                    You have not scheduled any waste collections yet. Keep your home clutter-free by booking your first pickup on the Book page.
                 </p>
             </div>
             """)
@@ -1512,158 +1616,150 @@ def render_customer_dashboard():
                     """)
 
     elif active_tab == "schedule":
-        if is_suspended:
-            st.error(
-                f"Booking access is currently suspended until **{suspension_status.get('expires_at')}**. "
-                f"{suspension_status.get('reason') or ''}"
-            )
-        else:
-            render_html("""
-            <div style="margin-bottom: 1.2rem;">
-                <h3 style="color: #16382B; margin-bottom: 0.2rem;">Book Your Doorstep Collection</h3>
-                <p style="color: #52796F; font-size: 0.95rem;">Select your sorted waste category, preferred collection time, and address.</p>
-            </div>
-            """)
+        with st.container():
+            if is_suspended:
+                st.error(
+                    f"Booking access is currently suspended until **{suspension_status.get('expires_at')}**. "
+                    f"{suspension_status.get('reason') or ''}"
+                )
+            else:
+                st.markdown("### Book a pickup")
+                st.caption("Choose your waste types, pickup window, and address.")
 
-            form_nonce = st.session_state.booking_form_nonce
-            waste_options = {
-                "Wet waste (Organic kitchen scraps & peels)": "Wet waste",
-                "Dry waste (Paper, clean cardboard, plastic & glass)": "Dry waste",
-                "Sanitary waste (Securely wrapped diapers & pads)": "Sanitary waste",
-            }
-            volume_options = [
-                "1 small bag / bin (< 5 kg)",
-                "2-3 medium bags (5-15 kg)",
-                "Bulk / Large carton box (> 15 kg)",
-            ]
-            row_ids_key = f"bk_waste_row_ids_{form_nonce}"
-            next_row_id_key = f"bk_next_waste_row_{form_nonce}"
-            if row_ids_key not in st.session_state:
-                st.session_state[row_ids_key] = [0]
-                st.session_state[next_row_id_key] = 1
-            row_ids = list(st.session_state[row_ids_key])
-
-            st.markdown("#### 1. Select Waste Category")
-            selected_waste_items = []
-            for row_number, row_id in enumerate(row_ids):
-                category_key = _waste_row_category_key(form_nonce, row_id)
-                quantity_key = _waste_row_quantity_key(form_nonce, row_id)
-                selected_elsewhere = {
-                    waste_options[st.session_state[_waste_row_category_key(form_nonce, other_id)]]
-                    for other_id in row_ids
-                    if other_id != row_id
-                    and st.session_state.get(_waste_row_category_key(form_nonce, other_id)) in waste_options
+                form_nonce = st.session_state.booking_form_nonce
+                waste_options = {
+                    "Wet waste (Organic kitchen scraps & peels)": "Wet waste",
+                    "Dry waste (Paper, clean cardboard, plastic & glass)": "Dry waste",
+                    "Sanitary waste (Securely wrapped diapers & pads)": "Sanitary waste",
                 }
-                available_categories = [
-                    label for label, category in waste_options.items()
-                    if category not in selected_elsewhere
+                volume_options = [
+                    "1 small bag / bin (< 5 kg)",
+                    "2-3 medium bags (5-15 kg)",
+                    "Bulk / Large carton box (> 15 kg)",
                 ]
-                if st.session_state.get(category_key) not in available_categories:
-                    st.session_state[category_key] = available_categories[0]
+                row_ids_key = f"bk_waste_row_ids_{form_nonce}"
+                next_row_id_key = f"bk_next_waste_row_{form_nonce}"
+                if row_ids_key not in st.session_state:
+                    st.session_state[row_ids_key] = [0]
+                    st.session_state[next_row_id_key] = 1
+                row_ids = list(st.session_state[row_ids_key])
 
-                row_columns = st.columns([3, 2, 0.6], vertical_alignment="bottom")
-                with row_columns[0]:
-                    category_label = st.selectbox(
-                        "Waste Category" if row_number == 0 else f"Waste Category {row_number + 1}",
-                        options=available_categories,
-                        key=category_key,
-                    )
-                with row_columns[1]:
-                    quantity = st.selectbox(
-                        "Estimated Volume" if row_number == 0 else f"Estimated Volume {row_number + 1}",
-                        options=volume_options,
-                        key=quantity_key,
-                    )
-                if row_id != 0:
-                    with row_columns[2]:
-                        st.button(
-                            "Remove",
-                            key=f"bk_remove_waste_row_{form_nonce}_{row_id}",
-                            on_click=_remove_waste_type_row,
-                            args=(form_nonce, row_id),
+                selected_waste_items = []
+                for row_number, row_id in enumerate(row_ids):
+                    category_key = _waste_row_category_key(form_nonce, row_id)
+                    quantity_key = _waste_row_quantity_key(form_nonce, row_id)
+                    selected_elsewhere = {
+                        waste_options[st.session_state[_waste_row_category_key(form_nonce, other_id)]]
+                        for other_id in row_ids
+                        if other_id != row_id
+                        and st.session_state.get(_waste_row_category_key(form_nonce, other_id)) in waste_options
+                    }
+                    available_categories = [
+                        label for label, category in waste_options.items()
+                        if category not in selected_elsewhere
+                    ]
+                    if st.session_state.get(category_key) not in available_categories:
+                        st.session_state[category_key] = available_categories[0]
+
+                    row_columns = st.columns([5, 3, 1.8], vertical_alignment="bottom")
+                    with row_columns[0]:
+                        category_label = st.selectbox(
+                            "Waste Category" if row_number == 0 else f"Waste Category {row_number + 1}",
+                            options=available_categories,
+                            key=category_key,
                         )
-                selected_waste_items.append(
-                    {"waste_type": waste_options[category_label], "quantity": quantity}
-                )
+                    with row_columns[1]:
+                        quantity = st.selectbox(
+                            "Estimated Volume" if row_number == 0 else f"Estimated Volume {row_number + 1}",
+                            options=volume_options,
+                            key=quantity_key,
+                        )
+                    if row_id != 0:
+                        with row_columns[2]:
+                            st.button(
+                                "Remove",
+                                key=f"bk_remove_waste_row_{form_nonce}_{row_id}",
+                                on_click=_remove_waste_type_row,
+                                args=(form_nonce, row_id),
+                            )
+                    selected_waste_items.append(
+                        {"waste_type": waste_options[category_label], "quantity": quantity}
+                    )
 
-            if len(row_ids) < len(waste_options):
-                st.button(
-                    "+ Add another type of waste",
-                    key=f"bk_add_waste_row_{form_nonce}",
-                    on_click=_add_waste_type_row,
-                    args=(form_nonce,),
-                )
+                if len(row_ids) < len(waste_options):
+                    st.button(
+                        "+ Add another type of waste",
+                        key=f"bk_add_waste_row_{form_nonce}",
+                        on_click=_add_waste_type_row,
+                        args=(form_nonce,),
+                    )
 
-            render_html("<div style='height: 0.8rem;'></div>")
-            col_b1, col_b2 = st.columns(2)
-
-            with col_b1:
-                st.markdown("#### 2. Select Date & Window")
+                render_html("<div style='height:0.5rem;'></div>")
+                date_column, time_column = st.columns(2)
                 min_p_date = date.today()
-                pickup_date_input = st.date_input("Pickup Date", min_value=min_p_date, value=min_p_date, key=f"bk_date_{form_nonce}")
-                slot_choice = st.selectbox(
-                    "Available Time Window",
-                    options=[
-                        "8:00 AM – 10:00 AM (Morning Slot)",
-                        "10:00 AM – 12:00 PM (Midday Slot)",
-                        "12:00 PM – 2:00 PM (Early Afternoon)",
-                        "2:00 PM – 4:00 PM (Afternoon Slot)",
-                        "4:00 PM – 6:00 PM (Evening Slot)"
-                    ],
-                    index=0,
-                    key=f"bk_slot_{form_nonce}"
-                )
+                with date_column:
+                    pickup_date_input = st.date_input(
+                        "Pickup Date",
+                        min_value=min_p_date,
+                        value=min_p_date,
+                        key=f"bk_date_{form_nonce}",
+                    )
+                with time_column:
+                    slot_choice = st.selectbox(
+                        "Available Time Window",
+                        options=[
+                            "8:00 AM – 10:00 AM (Morning Slot)",
+                            "10:00 AM – 12:00 PM (Midday Slot)",
+                            "12:00 PM – 2:00 PM (Early Afternoon)",
+                            "2:00 PM – 4:00 PM (Afternoon Slot)",
+                            "4:00 PM – 6:00 PM (Evening Slot)"
+                        ],
+                        index=0,
+                        key=f"bk_slot_{form_nonce}"
+                    )
 
-            with col_b2:
-                st.markdown("#### 3. Pickup Address & Instructions")
                 address_input = st.text_area(
-                    "Complete Address",
+                    "Pickup address",
                     placeholder="Apartment/House No., Building Name, Street, Locality, City",
                     help="Include landmark or floor details for easy access.",
                     key=f"bk_addr_{form_nonce}"
                 )
                 notes_input = st.text_input(
-                    "Optional Gate or Contact Instructions",
+                    "Instructions (optional)",
                     placeholder="e.g. Leave by door, call on arrival, gate code 402",
                     key=f"bk_notes_{form_nonce}"
                 )
 
-            render_html("<div style='height: 0.8rem;'></div>")
-            render_html("""
-            <div style="background: #F0FDF4; border: 1px solid #BBF7D0; border-radius: 8px;
-                        padding: 0.75rem 1rem; font-size: 0.85rem; color: #166534; line-height: 1.5;">
-                <b>Free Neighborhood Pickup:</b> Our verified partner will arrive during your chosen slot. Please keep each waste type in a separate bag or bin.
-            </div>
-            """)
-            render_html("<div style='height: 0.4rem;'></div>")
-            book_submit = st.button("Confirm & Schedule Pickup", type="primary", use_container_width=True)
+                st.caption(
+                    "Free neighborhood pickup. Keep each waste type in a separate bag or bin."
+                )
+                book_submit = st.button("Confirm pickup", type="primary", use_container_width=True)
 
-            if book_submit:
-                if not address_input.strip():
-                    st.error("Please enter your complete pickup address.")
-                elif pickup_date_input < date.today():
-                    st.error("Please select today or a future date for pickup.")
-                else:
-                    try:
-                        new_b_id = db.create_booking(
-                            customer_id=user["id"],
-                            waste_type=selected_waste_items[0]["waste_type"],
-                            quantity=selected_waste_items[0]["quantity"],
-                            pickup_date=pickup_date_input,
-                            pickup_slot=slot_choice.split(" (")[0],
-                            address=address_input,
-                            notes=notes_input,
-                            waste_items=selected_waste_items,
-                        )
-                        # Reset form fields cleanly and navigate straight to My Bookings & Live Tracking
-                        st.session_state.booking_form_nonce = form_nonce + 1
-                        st.session_state.cust_active_tab = "bookings"
-                        st.session_state.toast_msg = f"Booking #{new_b_id} successfully scheduled"
-                        st.rerun()
-                    except db.CustomerSuspendedError as exc:
-                        st.error(str(exc))
-                    except ValueError as exc:
-                        st.error(str(exc))
+                if book_submit:
+                    if not address_input.strip():
+                        st.error("Please enter your complete pickup address.")
+                    elif pickup_date_input < date.today():
+                        st.error("Please select today or a future date for pickup.")
+                    else:
+                        try:
+                            new_b_id = db.create_booking(
+                                customer_id=user["id"],
+                                waste_type=selected_waste_items[0]["waste_type"],
+                                quantity=selected_waste_items[0]["quantity"],
+                                pickup_date=pickup_date_input,
+                                pickup_slot=slot_choice.split(" (")[0],
+                                address=address_input,
+                                notes=notes_input,
+                                waste_items=selected_waste_items,
+                            )
+                            st.session_state.booking_form_nonce = form_nonce + 1
+                            st.session_state.current_page = _CUSTOMER_PAGE_BY_TAB["bookings"]
+                            st.session_state.toast_msg = f"Booking #{new_b_id} successfully scheduled"
+                            st.rerun()
+                        except db.CustomerSuspendedError as exc:
+                            st.error(str(exc))
+                        except ValueError as exc:
+                            st.error(str(exc))
 
     elif active_tab == "rewards":
         st.markdown("### My Rewards & Eco Points")
@@ -1699,7 +1795,6 @@ def render_customer_dashboard():
             """)
 
         render_html("<div style='height: 0.9rem;'></div>")
-        st.progress(progress_in_cycle / milestone_target if milestone_target else 0.0)
         plural = "collection" if remaining_for_bonus == 1 else "collections"
         render_html(f"""
         <div style="background: #EAF7EE; border: 1px solid #C7E8D2; border-radius: 14px; padding: 0.95rem 1.25rem; margin: 0.5rem 0 1.2rem 0; color: #1B4332; font-size: 0.94rem;">
@@ -1952,14 +2047,73 @@ def _booking_inspection_items(booking):
     ]
 
 
-def _queue_collector_inspection(bid, waste_type, payload, source_type):
+def _queue_collector_inspection(bid, waste_type, photos):
     type_key = _inspection_type_key(waste_type)
     st.session_state[f"insp_pending_{bid}_{type_key}"] = {
-        "payload": payload,
-        "source": source_type,
+        "photos": [dict(photo) for photo in photos],
         "waste_type": waste_type,
     }
     st.session_state[f"insp_running_{bid}_{type_key}"] = True
+
+
+def _start_collector_retake(bid, waste_type):
+    type_key = _inspection_type_key(waste_type)
+    st.session_state[f"insp_retake_{bid}_{type_key}"] = True
+    st.session_state.setdefault("collector_inspection_drafts", {}).setdefault(bid, {})[waste_type] = []
+
+
+def _cancel_collector_retake(bid, waste_type):
+    type_key = _inspection_type_key(waste_type)
+    if st.session_state.get("collector_camera_owner") == (str(bid), type_key):
+        _close_collector_camera()
+    retake_key = f"insp_retake_{bid}_{type_key}"
+    st.session_state[retake_key] = False
+    st.session_state.setdefault("collector_inspection_drafts", {}).setdefault(bid, {})[waste_type] = []
+    for mode in ("upload", "camera"):
+        nonce_key = f"insp_{mode}_nonce_{bid}_{type_key}"
+        st.session_state[nonce_key] = st.session_state.get(nonce_key, 0) + 1
+
+
+def _add_collector_uploads(bid, waste_type, widget_key, nonce_key):
+    photos = st.session_state.collector_inspection_drafts[bid][waste_type]
+    existing = {photo["bytes"] for photo in photos}
+    errors = []
+    for uploaded_file in st.session_state.get(widget_key, []):
+        valid, payload = _validate_inspection_image(uploaded_file)
+        if not valid:
+            errors.append(f"{html.escape(uploaded_file.name)}: {payload}")
+        elif payload["bytes"] not in existing:
+            payload["source"] = "upload"
+            photos.append(payload)
+            existing.add(payload["bytes"])
+    # Consume this selection once, so thumbnail removal survives later reruns.
+    st.session_state[nonce_key] = st.session_state.get(nonce_key, 0) + 1
+    st.session_state[f"{nonce_key}_errors"] = errors
+
+
+def _render_inspection_thumbnails(photos, bid, waste_type, removable=False):
+    type_key = _inspection_type_key(waste_type)
+    with st.container(horizontal=True):
+        for index, photo in enumerate(photos):
+            with st.container(width=150):
+                preview, width = _make_inspection_preview(photo["bytes"])
+                st.image(preview, width=min(width, 140))
+                st.caption(f"Photo {index + 1} ({photo.get('source', 'upload')}): "
+                           f"{html.escape(photo['filename'])}")
+                if removable:
+                    st.button(
+                        "Remove",
+                        key=f"insp_remove_photo_{bid}_{type_key}_{index}",
+                        on_click=_remove_collector_draft_photo,
+                        args=(bid, waste_type, index),
+                    )
+
+
+def _remove_collector_draft_photo(bid, waste_type, photo_index):
+    drafts = st.session_state.setdefault("collector_inspection_drafts", {}).setdefault(bid, {})
+    photos = drafts.get(waste_type, [])
+    if 0 <= photo_index < len(photos):
+        photos.pop(photo_index)
 
 
 def _render_compact_inspection_result(result):
@@ -1982,43 +2136,38 @@ def _render_compact_inspection_result(result):
 
 def _render_collector_image_input(booking, pickup_inspections=None):
     """
-    Render an independent photo inspection for every waste type in an active pickup.
+    Render a photo-submission workflow for every waste type in an active pickup.
     """
     bid = booking["id"]
     if "collector_inspection_photos" not in st.session_state:
         st.session_state.collector_inspection_photos = {}
-    if "collector_inspection_results" not in st.session_state:
-        st.session_state.collector_inspection_results = {}
+    if "collector_inspection_drafts" not in st.session_state:
+        st.session_state.collector_inspection_drafts = {}
     items = _booking_inspection_items(booking)
     if not items:
         st.error("This pickup has no valid waste types to inspect.")
         return
 
     photos_by_type = st.session_state.collector_inspection_photos.get(bid, {})
-    if isinstance(photos_by_type, dict) and "bytes" in photos_by_type and len(items) == 1:
-        photos_by_type = {items[0]["waste_type"]: photos_by_type}
-    elif not isinstance(photos_by_type, dict) or "bytes" in photos_by_type:
+    if not isinstance(photos_by_type, dict):
         photos_by_type = {}
-    results_by_type = st.session_state.collector_inspection_results.get(bid, {})
-    if isinstance(results_by_type, dict) and "status" in results_by_type and len(items) == 1:
-        results_by_type = {items[0]["waste_type"]: results_by_type}
-    elif not isinstance(results_by_type, dict) or "status" in results_by_type:
-        results_by_type = {}
+    for waste_type in list(photos_by_type):
+        stored_photos = photos_by_type[waste_type]
+        if isinstance(stored_photos, dict) and "bytes" in stored_photos:
+            photos_by_type[waste_type] = [stored_photos]
+        elif not isinstance(stored_photos, list):
+            photos_by_type[waste_type] = []
+    drafts_by_type = st.session_state.collector_inspection_drafts.get(bid, {})
+    if not isinstance(drafts_by_type, dict):
+        drafts_by_type = {}
     st.session_state.collector_inspection_photos[bid] = photos_by_type
-    st.session_state.collector_inspection_results[bid] = results_by_type
+    st.session_state.collector_inspection_drafts[bid] = drafts_by_type
 
-    latest_by_type = {}
-    for record in pickup_inspections or []:
-        record_type = str(record.get("waste_type") or "").strip()
-        if not record_type and len(items) == 1:
-            record_type = items[0]["waste_type"]
-        if record_type:
-            latest_by_type.setdefault(record_type.casefold(), record)
-        elif str(record.get("expected_waste_type") or "").strip().casefold() == str(
-            booking.get("waste_type") or ""
-        ).strip().casefold():
-            for item in items:
-                latest_by_type.setdefault(item["waste_type"].casefold(), record)
+    submissions_by_type = db.get_inspection_submissions_by_type(
+        booking,
+        pickup_inspections or [],
+        collector_id=user["id"],
+    )
 
     pending_waste_types = db.get_pending_waste_types(bid, user["id"])
     checked_count = max(0, len(items) - len(pending_waste_types))
@@ -2028,37 +2177,28 @@ def _render_collector_image_input(booking, pickup_inspections=None):
     for item in items:
         waste_type = item["waste_type"]
         type_key = _inspection_type_key(waste_type)
-        nonce_key = f"insp_nonce_{bid}_{type_key}"
-        if nonce_key not in st.session_state:
-            st.session_state[nonce_key] = 0
-        nonce = st.session_state[nonce_key]
         running_key = f"insp_running_{bid}_{type_key}"
         pending_key = f"insp_pending_{bid}_{type_key}"
-        result = latest_by_type.get(waste_type.casefold()) or results_by_type.get(waste_type)
-        photo = photos_by_type.get(waste_type)
+        retake_key = f"insp_retake_{bid}_{type_key}"
+        upload_nonce_key = f"insp_upload_nonce_{bid}_{type_key}"
+        camera_nonce_key = f"insp_camera_nonce_{bid}_{type_key}"
+        upload_nonce = st.session_state.get(upload_nonce_key, 0)
+        camera_nonce = st.session_state.get(camera_nonce_key, 0)
+        photo_history = submissions_by_type.get(waste_type.casefold(), {})
+        latest_submission = photo_history.get("latest")
+        latest_resolved_submission = photo_history.get("latest_resolved")
+        visible_submission = latest_resolved_submission or latest_submission
+        is_resolved = latest_resolved_submission is not None
+        result_status = str((visible_submission or {}).get("status") or "").lower()
+        draft_photos = drafts_by_type.setdefault(waste_type, [])
+        is_retaking = bool(st.session_state.get(retake_key, False))
 
-        status = str((result or {}).get("ai_result") or (result or {}).get("status") or "").lower()
-        is_resolved = (
-            status in ("confirmed", "not_detected")
-            and (
-                result.get("source") in (None, "gemini")
-                or (
-                    result.get("source") == "manual"
-                    and result.get("manual_check")
-                    and result.get("error_code") in db.MANUAL_CHECK_ERROR_CODES
-                )
-            )
-        )
-        if status == "confirmed" and is_resolved:
+        if result_status == "confirmed":
             status_label, status_color, status_bg = "Violation", "#B42318", "#FEE4E2"
-        elif status == "not_detected" and is_resolved:
+        elif result_status == "not_detected":
             status_label, status_color, status_bg = "Clean", "#16794B", "#E8F5E9"
-        elif (
-            status == "uncertain"
-            and result.get("source") == "fallback"
-            and result.get("error_code") in db.MANUAL_CHECK_ERROR_CODES
-        ):
-            status_label, status_color, status_bg = "Needs manual check", "#8A5A00", "#FFF4CC"
+        elif result_status == "uncertain":
+            status_label, status_color, status_bg = "Needs review", "#8A5A00", "#FFF4CC"
         else:
             status_label, status_color, status_bg = "Pending", "#52665A", "#EEF2EF"
 
@@ -2074,188 +2214,273 @@ def _render_collector_image_input(booking, pickup_inspections=None):
             )
 
             if is_resolved:
-                if photo:
-                    preview_bytes, preview_width = _make_inspection_preview(photo["bytes"])
-                    _, thumbnail_col, _ = st.columns([1, 2, 1], vertical_alignment="center")
-                    with thumbnail_col:
-                        st.image(
-                            preview_bytes,
-                            caption=f"{photo.get('source', 'upload').title()}: {html.escape(photo['filename'])}",
-                            width=min(preview_width, 140),
-                        )
+                saved_photos = photos_by_type.get(waste_type, [])
+                if saved_photos:
+                    _render_inspection_thumbnails(saved_photos, bid, waste_type)
                 else:
-                    _, thumbnail_col, _ = st.columns([1, 2, 1], vertical_alignment="center")
-                    with thumbnail_col:
-                        render_html(
-                            "<div style='height:90px;display:flex;align-items:center;justify-content:center;"
-                            "border-radius:10px;background:#F4F9F5;color:#6D8578;font-size:0.82rem;'>"
-                            "Photo unavailable</div>"
-                        )
-                result_label = "Violation confirmed" if status == "confirmed" else "No violation detected"
-                st.markdown(f"**{result_label}**")
+                    for photo_index, record in enumerate(
+                        (visible_submission or {}).get("records", []),
+                        start=1,
+                    ):
+                        filename = (record.get("image_meta") or {}).get("filename") or "Photo unavailable"
+                        st.caption(f"Photo {photo_index}: {html.escape(str(filename))}")
+                result_label = (
+                    "Violation: at least one photo shows a segregation issue."
+                    if result_status == "confirmed"
+                    else "Clean: every photo in the submission was clean."
+                )
+                render_html(f"""
+                <div style="background:#d8ead9;border:1px solid #cfdfcf;border-radius:12px;
+                            padding:0.85rem 1rem;color:#14422a;font-weight:600;">
+                    {result_label}
+                </div>
+                """)
                 with st.expander(
-                    "Inspection details",
+                    "Photo inspection details",
                     expanded=False,
                     key=f"insp_details_{bid}_{type_key}",
                 ):
-                    if result:
-                        _render_compact_inspection_result(result)
-            else:
-                mode = st.radio(
-                    f"Photo input for {waste_type}",
-                    options=["Upload Image", "Use Camera"],
-                    horizontal=True,
-                    key=f"insp_mode_{bid}_{type_key}_{nonce}",
-                    label_visibility="collapsed",
+                    for photo_index, record in enumerate(
+                        (visible_submission or {}).get("records", []),
+                        start=1,
+                    ):
+                        st.markdown(f"**Photo {photo_index}**")
+                        _render_compact_inspection_result(record)
+                if not is_retaking:
+                    st.button(
+                        "Retake photos",
+                        key=f"insp_retake_button_{bid}_{type_key}",
+                        on_click=_start_collector_retake,
+                        args=(bid, waste_type),
+                    )
+
+            if latest_submission and not latest_submission["resolved"]:
+                unclear_names = ", ".join(
+                    html.escape(name) for name in latest_submission["unclear_photos"]
                 )
-                candidate_file = None
-                source_type = "upload"
-                if mode == "Upload Image":
-                    candidate_file = st.file_uploader(
-                        f"Select a {waste_type} photo (JPG, PNG, WEBP — max 10 MB)",
+                previous_result_note = (
+                    " The previous resolved result remains in effect."
+                    if is_resolved
+                    else ""
+                )
+                st.warning(
+                    f"Needs review: {unclear_names or 'some photos were not resolved'}. "
+                    "Add replacement photos and inspect them as a new submission."
+                    + previous_result_note
+                )
+                with st.expander(
+                    "Latest submission photo results",
+                    expanded=False,
+                    key=f"insp_latest_submission_{bid}_{type_key}",
+                ):
+                    for photo_index, record in enumerate(latest_submission["records"], start=1):
+                        filename = (record.get("image_meta") or {}).get("filename") or "Unnamed photo"
+                        st.markdown(f"**Photo {photo_index}: {html.escape(str(filename))}**")
+                        _render_compact_inspection_result(record)
+
+            if not is_resolved or is_retaking:
+                if is_retaking:
+                    st.button(
+                        "Cancel retake",
+                        key=f"insp_cancel_retake_{bid}_{type_key}",
+                        on_click=_cancel_collector_retake,
+                        args=(bid, waste_type),
+                    )
+                photo_method = st.radio(
+                    "Photo method",
+                    ("Upload photo", "Take photo"),
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    key=f"insp_photo_method_{bid}_{type_key}",
+                    on_change=_close_collector_camera,
+                )
+                camera_notice_key = f"insp_camera_notice_{bid}_{type_key}"
+                camera_notice = st.session_state.pop(camera_notice_key, None)
+                if camera_notice:
+                    st.warning(camera_notice)
+
+                if photo_method == "Upload photo":
+                    upload_key = f"insp_upload_{bid}_{type_key}_{upload_nonce}"
+                    st.file_uploader(
+                        f"Upload {waste_type} photos (JPG, PNG, WEBP, max 10 MB each)",
                         type=["jpg", "jpeg", "png", "webp"],
-                        accept_multiple_files=False,
-                        key=f"insp_upload_{bid}_{type_key}_{nonce}",
+                        accept_multiple_files=True,
+                        key=upload_key,
                         max_upload_size=10,
+                        on_change=_add_collector_uploads,
+                        args=(bid, waste_type, upload_key, upload_nonce_key),
                     )
+                    for error in st.session_state.pop(f"{upload_nonce_key}_errors", []):
+                        st.error(error)
                 else:
-                    source_type = "camera"
-                    candidate_file = st.camera_input(
-                        f"Capture a {waste_type} photo",
-                        key=f"insp_camera_{bid}_{type_key}_{nonce}",
+                    camera_open_key = _inspection_camera_open_key(bid, type_key)
+                    camera_is_open = (
+                        bool(st.session_state.get(camera_open_key, False))
+                        and st.session_state.get("collector_camera_owner") == (str(bid), type_key)
                     )
-
-                pending = st.session_state.get(pending_key)
-                payload = pending["payload"] if pending else None
-                if pending:
-                    source_type = pending["source"]
-                if payload is None and candidate_file is not None:
-                    is_valid, candidate_payload = _validate_inspection_image(candidate_file)
-                    if is_valid:
-                        payload = candidate_payload
+                    if not camera_is_open:
+                        st.button(
+                            "Open camera",
+                            key=f"insp_open_camera_{bid}_{type_key}",
+                            on_click=_open_collector_camera,
+                            args=(bid, type_key),
+                        )
                     else:
-                        st.error(candidate_payload)
-
-                if payload is not None:
-                    preview_bytes, preview_width = _make_inspection_preview(payload["bytes"])
-                    _, preview_col, _ = st.columns([1, 3, 1], vertical_alignment="center")
-                    with preview_col:
-                        st.image(
-                            preview_bytes,
-                            caption=f"{payload['filename']} · {payload['format']} · "
-                            f"{payload['width']}×{payload['height']}px · {payload['size_kb']} KB",
-                            width=preview_width,
+                        st.button(
+                            "Close camera",
+                            key=f"insp_close_camera_{bid}_{type_key}",
+                            on_click=_close_collector_camera,
                         )
-                elif photo:
-                    preview_bytes, preview_width = _make_inspection_preview(photo["bytes"])
-                    _, preview_col, _ = st.columns([1, 3, 1], vertical_alignment="center")
-                    with preview_col:
-                        st.image(
-                            preview_bytes,
-                            caption=f"Last submitted photo: {html.escape(photo['filename'])}",
-                            width=preview_width,
+                        camera_file = st.camera_input(
+                            f"Take photo — capture a {waste_type} photo",
+                            key=f"insp_camera_{bid}_{type_key}_{camera_nonce}",
                         )
+                        if camera_file is not None:
+                            is_valid, payload = _validate_inspection_image(camera_file)
+                            if not is_valid:
+                                st.error(payload)
+                            else:
+                                payload["source"] = "camera"
+                                existing_bytes = {photo["bytes"] for photo in draft_photos}
+                                if payload["bytes"] in existing_bytes:
+                                    st.session_state[camera_notice_key] = (
+                                        f"{payload['filename']} is already in this submission."
+                                    )
+                                else:
+                                    draft_photos.append(payload)
+                                _close_collector_camera()
+                                st.rerun()
 
                 is_running = bool(st.session_state.get(running_key))
-                st.button(
-                    f"Submit {waste_type} Photo for AI Inspection",
-                    key=f"insp_submit_{bid}_{type_key}_{nonce}",
-                    type="primary",
-                    use_container_width=True,
-                    disabled=is_running or payload is None,
-                    on_click=_queue_collector_inspection,
-                    args=(bid, waste_type, payload, source_type),
-                )
+                if draft_photos:
+                    _render_inspection_thumbnails(draft_photos, bid, waste_type, removable=True)
+                    st.button(
+                        f"Inspect photos ({len(draft_photos)})",
+                        key=f"insp_submit_{bid}_{type_key}",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=is_running,
+                        on_click=_queue_collector_inspection,
+                        args=(bid, waste_type, draft_photos),
+                    )
 
                 if is_running:
                     pending = st.session_state[pending_key]
+                    inspection_progress = st.progress(
+                        0.0,
+                        text=f"0 of {len(pending['photos'])} checked",
+                    )
+
+                    def _update_inspection_progress(done, total):
+                        inspection_progress.progress(
+                            done / total,
+                            text=f"{done} of {total} checked",
+                        )
+
                     try:
-                        with st.spinner(f"Analyzing {waste_type} photo with Gemini Vision..."):
-                            ai_result = inspection_service.inspect_booking_waste_image(
+                        with st.spinner(f"Analyzing {waste_type} photo submission..."):
+                            submission_result = inspection_service.inspect_booking_waste_submission(
                                 collector_id=user["id"],
                                 booking_id=bid,
-                                image_bytes=pending["payload"]["bytes"],
-                                filename=pending["payload"]["filename"],
-                                image_source=pending["source"],
+                                photos=[
+                                    {
+                                        "bytes": photo["bytes"],
+                                        "filename": photo["filename"],
+                                        "image_source": photo.get("source", "upload"),
+                                    }
+                                    for photo in pending["photos"]
+                                ],
                                 waste_type=pending["waste_type"],
+                                progress_callback=_update_inspection_progress,
                             )
-                        pending_photo = dict(pending["payload"])
-                        pending_photo["source"] = pending["source"]
-                        pending_photo["submitted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        photos_by_type[waste_type] = pending_photo
-                        results_by_type[waste_type] = ai_result
-                        st.session_state[nonce_key] = nonce + 1
-                        st.session_state.toast_msg = (
-                            f"{waste_type} AI inspection complete for Pickup #{bid}: "
-                            f"{ai_result['status'].replace('_', ' ').title()}"
-                        )
+                        if submission_result["resolved"]:
+                            resolved_photos = [dict(photo) for photo in pending["photos"]]
+                            for photo in resolved_photos:
+                                photo["submitted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            photos_by_type[waste_type] = resolved_photos
+                            st.session_state[retake_key] = False
+                        drafts_by_type[waste_type] = []
+                        st.session_state[upload_nonce_key] = upload_nonce + 1
+                        st.session_state[camera_nonce_key] = camera_nonce + 1
+                        if is_resolved and not submission_result["resolved"]:
+                            st.session_state.toast_msg = (
+                                f"{waste_type} retake needs review. The previous successful result is kept; "
+                                "remove or replace unclear photos."
+                            )
+                        else:
+                            st.session_state.toast_msg = (
+                                f"{waste_type} photo submission for Pickup #{bid}: "
+                                f"{submission_result['status'].replace('_', ' ').title()}"
+                            )
                         st.rerun()
                     except inspection_service.InspectionDuplicateError as exc:
                         st.warning(str(exc))
                     except inspection_service.InspectionError as exc:
                         st.error(str(exc))
                     finally:
+                        inspection_progress.empty()
                         st.session_state[running_key] = False
                         st.session_state.pop(pending_key, None)
 
-                if result:
-                    _render_compact_inspection_result(result)
-
-                if result and result.get("status") == "uncertain":
+            if latest_submission and not latest_submission["resolved"]:
+                for record in latest_submission["records"]:
                     if (
-                        result.get("source") == "fallback"
-                        and result.get("error_code") in db.MANUAL_CHECK_ERROR_CODES
+                        record.get("source") != "fallback"
+                        or record.get("error_code") not in db.MANUAL_CHECK_ERROR_CODES
+                        or record.get("ai_result") != "uncertain"
                     ):
-                        with st.expander(
-                            "Manual check",
-                            expanded=False,
-                            key=f"insp_manual_{bid}_{type_key}",
-                        ):
-                            violation_categories = sorted(
-                                gemini_vision_service.VALID_VIOLATION_CATEGORIES - {"none", "uncertain"}
+                        continue
+                    filename = (record.get("image_meta") or {}).get("filename") or "Unclear photo"
+                    with st.expander(
+                        f"Manual check · {filename}",
+                        expanded=False,
+                        key=f"insp_manual_{bid}_{type_key}_{record['inspection_id']}",
+                    ):
+                        violation_categories = sorted(
+                            gemini_vision_service.VALID_VIOLATION_CATEGORIES - {"none", "uncertain"}
+                        )
+                        manual_category = st.selectbox(
+                            f"Manual violation category for {waste_type}",
+                            violation_categories,
+                            format_func=lambda value: value.replace("_", " ").title(),
+                            key=f"insp_manual_category_{bid}_{type_key}_{record['inspection_id']}",
+                        )
+                        clean_col, violation_col = st.columns(2, vertical_alignment="center")
+                        with clean_col:
+                            clean_clicked = st.button(
+                                "No violation",
+                                key=f"insp_manual_clean_{bid}_{type_key}_{record['inspection_id']}",
+                                use_container_width=True,
                             )
-                            manual_category = st.selectbox(
-                                f"Manual violation category for {waste_type}",
-                                violation_categories,
-                                format_func=lambda value: value.replace("_", " ").title(),
-                                key=f"insp_manual_category_{bid}_{type_key}",
+                        with violation_col:
+                            violation_clicked = st.button(
+                                "Confirm violation",
+                                key=f"insp_manual_violation_{bid}_{type_key}_{record['inspection_id']}",
+                                use_container_width=True,
                             )
-                            clean_col, violation_col = st.columns(2, vertical_alignment="center")
-                            with clean_col:
-                                clean_clicked = st.button(
-                                    "No violation",
-                                    key=f"insp_manual_clean_{bid}_{type_key}",
-                                    use_container_width=True,
+                        if clean_clicked:
+                            try:
+                                inspection_service.resolve_inspection_manual_check(
+                                    collector_id=user["id"],
+                                    booking_id=bid,
+                                    inspection_id=record["inspection_id"],
+                                    status="not_detected",
                                 )
-                            with violation_col:
-                                violation_clicked = st.button(
-                                    "Confirm violation",
-                                    key=f"insp_manual_violation_{bid}_{type_key}",
-                                    use_container_width=True,
+                                st.rerun()
+                            except inspection_service.InspectionError as exc:
+                                st.error(str(exc))
+                        if violation_clicked:
+                            try:
+                                inspection_service.resolve_inspection_manual_check(
+                                    collector_id=user["id"],
+                                    booking_id=bid,
+                                    inspection_id=record["inspection_id"],
+                                    status="confirmed",
+                                    violation_category=manual_category,
                                 )
-                            if clean_clicked:
-                                try:
-                                    inspection_service.resolve_inspection_manual_check(
-                                        collector_id=user["id"],
-                                        booking_id=bid,
-                                        inspection_id=result["inspection_id"],
-                                        status="not_detected",
-                                    )
-                                    st.rerun()
-                                except inspection_service.InspectionError as exc:
-                                    st.error(str(exc))
-                            if violation_clicked:
-                                try:
-                                    inspection_service.resolve_inspection_manual_check(
-                                        collector_id=user["id"],
-                                        booking_id=bid,
-                                        inspection_id=result["inspection_id"],
-                                        status="confirmed",
-                                        violation_category=manual_category,
-                                    )
-                                    st.rerun()
-                                except inspection_service.InspectionError as exc:
-                                    st.error(str(exc))
+                                st.rerun()
+                            except inspection_service.InspectionError as exc:
+                                st.error(str(exc))
 
     pending_waste_types = db.get_pending_waste_types(bid, user["id"])
     if pending_waste_types:
@@ -2263,7 +2488,7 @@ def _render_collector_image_input(booking, pickup_inspections=None):
     else:
         st.caption("Every booked waste type has a resolved inspection.")
     if st.button(
-        f"Complete Pickup #{bid}",
+        "Complete pickup",
         key=f"complete_pickup_{bid}",
         type="primary",
         use_container_width=True,
@@ -2273,6 +2498,7 @@ def _render_collector_image_input(booking, pickup_inspections=None):
         if completed_ok:
             st.session_state.get("collector_inspection_photos", {}).pop(bid, None)
             st.session_state.get("collector_inspection_results", {}).pop(bid, None)
+            st.session_state.get("collector_inspection_drafts", {}).pop(bid, None)
             st.session_state.toast_msg = f"Pickup #{bid} completed and logged."
             st.rerun()
         else:
@@ -2291,6 +2517,39 @@ def _show_inspection_required_popup():
     st.warning("Required: Upload or capture a waste photograph and submit it for AI inspection above to unlock 'Complete Pickup'.")
 
 
+def _render_collector_navbar(coll_tab, open_count, active_count, completed_count, inspection_count):
+    with st.container(key="wastedash_nav"):
+        nav_brand, nav_links = st.columns([0.75, 2.8], vertical_alignment="center")
+        with nav_brand:
+            render_html('<div class="wastedash-brand">WasteDash</div>')
+
+        with nav_links:
+            collector_nav_items = (
+                ("open", f"Open Requests ({open_count})", "nav_collector_open"),
+                ("active", f"In-Progress ({active_count})", "nav_collector_active"),
+                ("completed", f"Completed", "nav_collector_completed"),
+                ("inspections", f"AI History", "nav_collector_inspections"),
+            )
+            nav_columns = st.columns(
+                [len(label) + 4 for _, label, _ in collector_nav_items] + [len("Logout") + 4],
+                vertical_alignment="center",
+            )
+            for column, (tab_name, label, key) in zip(nav_columns, collector_nav_items):
+                with column:
+                    st.button(
+                        label,
+                        key=key,
+                        type="primary" if coll_tab == tab_name else "secondary",
+                        use_container_width=True,
+                        on_click=_set_page,
+                        args=(_COLLECTOR_PAGE_BY_TAB[tab_name],),
+                    )
+
+            with nav_columns[4]:
+                if st.button("Logout", key="nav_logout", use_container_width=True):
+                    logout()
+
+
 # -----------------------------------------------------------------------------
 # PAGE 5: Collector Dashboard & Work Queue
 # -----------------------------------------------------------------------------
@@ -2307,125 +2566,97 @@ def render_collector_dashboard():
     first_name = user["name"].split()[0]
     online = bool(user["online_status"]) if "online_status" in user.keys() else True
 
-    # Collector Header Banner
-    render_html(f"""
-    <div style="background: #0F291E; border-radius: 12px; padding: 1.75rem 2rem; color: white; margin-bottom: 1.5rem; border: 1px solid #1E3D30; box-shadow: 0 1px 3px rgba(0,0,0,0.06);">
-        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
-            <div>
-                <span class="role-badge role-badge-collector" style="margin-bottom: 0.5rem;">COLLECTION PARTNER HUB</span>
-                <h1 style="color: white; margin: 0.25rem 0 0.4rem 0; font-size: clamp(1.6rem, 2.8vw, 2.1rem); font-weight: 700; letter-spacing: -0.02em;">Partner Portal — {first_name}</h1>
-                <p style="color: #CBD5E1; font-size: 0.925rem; margin: 0; max-width: 580px;">
-                    Accept neighborhood pickup jobs, navigate to collection addresses, and verify segregation at the doorstep.
-                </p>
-            </div>
-            <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.25rem; border: 1px solid rgba(255,255,255,0.14); text-align: center;">
-                <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Duty Status</div>
-                <div style="font-size: 1.15rem; font-weight: 700; color: {'#4ADE80' if online else '#FBBF24'}; margin-top: 2px;">
-                    {'ONLINE & READY' if online else 'OFFLINE (PAUSED)'}
-                </div>
-            </div>
-        </div>
-    </div>
-    """)
+    coll_tab = _COLLECTOR_TAB_BY_PAGE.get(st.session_state.current_page)
+    if coll_tab is None:
+        coll_tab = "open"
+        st.session_state.current_page = _COLLECTOR_PAGE_BY_TAB[coll_tab]
 
-    # Online / Offline Toggle
-    new_online = st.toggle("Accepting New Collection Requests (Online Duty)", value=online, help="Turn this off when taking a break or outside working hours.")
-    if new_online != online:
-        db.set_collector_online_status(user["id"], new_online)
-        st.rerun()
-
-    render_html("<div style='height: 0.8rem;'></div>")
-
-    # Collector Stats & Earnings Summary
-    open_requests = db.get_open_bookings() if new_online else []
+    open_requests = db.get_open_bookings() if online else []
     my_collections = db.get_collector_bookings(user["id"])
     collector_inspections = inspection_service.get_collector_inspection_history(user["id"])
     active_jobs = [b for b in my_collections if b["status"] in db.ACTIVE_BOOKING_STATUSES]
     completed_jobs = [b for b in my_collections if b["status"] in db.COMPLETED_BOOKING_STATUSES]
     estimated_earnings = len(completed_jobs) * 75  # Estimated projection (INR 75 avg per pickup)
+    camera_owner = st.session_state.get("collector_camera_owner")
+    if camera_owner and (
+        coll_tab != "active"
+        or str(camera_owner[0]) not in {str(job["id"]) for job in active_jobs}
+    ):
+        _close_collector_camera()
 
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        render_html(f"""
-        <div class="metric-box">
-            <div class="metric-box-title">Nearby Open Requests</div>
-            <div class="metric-box-value">{len(open_requests)}</div>
-            <div class="metric-box-sub">{'Available to accept' if new_online else 'Turn duty online to view'}</div>
-        </div>
-        """)
-    with m2:
-        render_html(f"""
-        <div class="metric-box">
-            <div class="metric-box-title">Active Assigned Jobs</div>
-            <div class="metric-box-value">{len(active_jobs)}</div>
-            <div class="metric-box-sub">In progress today</div>
-        </div>
-        """)
-    with m3:
-        render_html(f"""
-        <div class="metric-box">
-            <div class="metric-box-title">Completed Collections</div>
-            <div class="metric-box-value">{len(completed_jobs)}</div>
-            <div class="metric-box-sub">Successfully recycled</div>
-        </div>
-        """)
-    with m4:
-        render_html(f"""
-        <div class="metric-box">
-            <div class="metric-box-title">Estimated Earnings</div>
-            <div class="metric-box-value" style="color: #2E7D32;">INR {estimated_earnings}</div>
-            <div class="metric-box-sub">Estimated (~INR 75/trip)</div>
-        </div>
-        """)
-
-    render_html("<div style='height: 1.5rem;'></div>")
-
-    # Stateful 4-tab navigation so accepting a pickup immediately switches to "In-Progress Jobs"
-    if "coll_active_tab" not in st.session_state:
-        st.session_state.coll_active_tab = "open"
-
-    coll_tab = st.session_state.coll_active_tab
-    ct1, ct2, ct3, ct4 = st.columns(4)
-    with ct1:
-        st.button(
-            f"Open Requests ({len(open_requests)})",
-            key="coll_nav_open",
-            type="primary" if coll_tab == "open" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("coll_active_tab", "open"),
-        )
-    with ct2:
-        st.button(
-            f"In-Progress Jobs ({len(active_jobs)})",
-            key="coll_nav_active",
-            type="primary" if coll_tab == "active" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("coll_active_tab", "active"),
-        )
-    with ct3:
-        st.button(
-            f"Completed & Earnings ({len(completed_jobs)})",
-            key="coll_nav_completed",
-            type="primary" if coll_tab == "completed" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("coll_active_tab", "completed"),
-        )
-    with ct4:
-        st.button(
-            f"AI Inspection History ({len(collector_inspections)})",
-            key="coll_nav_inspections",
-            type="primary" if coll_tab == "inspections" else "secondary",
-            use_container_width=True,
-            on_click=_select_dashboard_module,
-            args=("coll_active_tab", "inspections"),
-        )
-
-    render_html("<div style='height: 1rem;'></div>")
+    _render_collector_navbar(
+        coll_tab,
+        len(open_requests),
+        len(active_jobs),
+        len(completed_jobs),
+        len(collector_inspections),
+    )
 
     if coll_tab == "open":
+        render_html(f"""
+        <div class="partner-portal-hero" style="background: #0F291E; border-radius: 12px; padding: 1.75rem 2rem; color: white; margin-bottom: 1.5rem; border: 1px solid #1E3D30; box-shadow: 0 1px 3px rgba(0,0,0,0.06);">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
+                <div>
+                    <span class="role-badge role-badge-collector" style="margin-bottom: 0.5rem;">COLLECTION PARTNER HUB</span>
+                    <h1 style="color: white; margin: 0.25rem 0 0.4rem 0; font-size: clamp(1.6rem, 2.8vw, 2.1rem); font-weight: 700; letter-spacing: -0.02em;">Partner Portal — {first_name}</h1>
+                    <p style="color: #CBD5E1; font-size: 0.925rem; margin: 0; max-width: 580px;">
+                        Accept neighborhood pickup jobs, navigate to collection addresses, and verify segregation at the doorstep.
+                    </p>
+                </div>
+                <div style="background: rgba(255,255,255,0.08); border-radius: 8px; padding: 0.75rem 1.25rem; border: 1px solid rgba(255,255,255,0.14); text-align: center;">
+                    <div style="font-size: 0.7rem; color: #94A3B8; font-weight: 600; text-transform: uppercase;">Duty Status</div>
+                    <div style="font-size: 1.15rem; font-weight: 700; color: {'#4ADE80' if online else '#FBBF24'}; margin-top: 2px;">
+                        {'ONLINE & READY' if online else 'OFFLINE (PAUSED)'}
+                    </div>
+                </div>
+            </div>
+        </div>
+        """)
+
+        new_online = st.toggle("Accepting New Collection Requests (Online Duty)", value=online)
+        st.caption("Turn this off when taking a break or outside working hours.")
+        if new_online != online:
+            db.set_collector_online_status(user["id"], new_online)
+            st.rerun()
+
+        render_html("<div style='height: 0.8rem;'></div>")
+
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Nearby Open Requests</div>
+                <div class="metric-box-value">{len(open_requests)}</div>
+                <div class="metric-box-sub">{'Available to accept' if new_online else 'Turn duty online to view'}</div>
+            </div>
+            """)
+        with m2:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Active Assigned Jobs</div>
+                <div class="metric-box-value">{len(active_jobs)}</div>
+                <div class="metric-box-sub">In progress today</div>
+            </div>
+            """)
+        with m3:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Completed Collections</div>
+                <div class="metric-box-value">{len(completed_jobs)}</div>
+                <div class="metric-box-sub">Successfully recycled</div>
+            </div>
+            """)
+        with m4:
+            render_html(f"""
+            <div class="metric-box">
+                <div class="metric-box-title">Estimated Earnings</div>
+                <div class="metric-box-value" style="color: #2E7D32;">INR {estimated_earnings}</div>
+                <div class="metric-box-sub">Estimated (~INR 75/trip)</div>
+            </div>
+            """)
+
+        render_html("<div style='height: 1.5rem;'></div>")
+
         if not new_online:
             st.info("You are currently OFFLINE. Toggle 'Accepting New Collection Requests' to Online above to see available requests.")
         elif not open_requests:
@@ -2499,7 +2730,7 @@ def render_collector_dashboard():
                         else:
                             success = db.accept_booking(b["id"], user["id"])
                             if success:
-                                st.session_state.coll_active_tab = "active"
+                                st.session_state.current_page = _COLLECTOR_PAGE_BY_TAB["active"]
                                 st.session_state.toast_msg = f"Pickup #{b['id']} accepted and moved to In-Progress Jobs."
                                 st.rerun()
                             else:
@@ -2645,7 +2876,7 @@ if user is not None:
                 page = "Tutorial"
                 st.session_state.current_page = page
         else:
-            if page in ("Landing", "Auth", "CustomerDashboard", "Tutorial"):
+            if page in ("Landing", "Auth", "Tutorial") or page in _CUSTOMER_DASHBOARD_PAGES:
                 page = "CollectorDashboard"
                 st.session_state.current_page = page
     else:
@@ -2653,9 +2884,11 @@ if user is not None:
         if not quiz_passed:
             page = "Tutorial"
             st.session_state.current_page = page
-        elif page in ("Landing", "Auth", "CollectorDashboard"):
+        elif page in ("Landing", "Auth") or page in _COLLECTOR_DASHBOARD_PAGES:
             page = "CustomerDashboard"
             st.session_state.current_page = page
+
+_sync_collector_camera_page(page)
 
 if page == "Landing":
     if user is not None:
@@ -2675,9 +2908,9 @@ elif page == "Auth":
         render_auth_page()
 elif page == "Tutorial":
     render_tutorial_page()
-elif page == "CustomerDashboard":
+elif page in _CUSTOMER_DASHBOARD_PAGES:
     render_customer_dashboard()
-elif page == "CollectorDashboard":
+elif page in _COLLECTOR_DASHBOARD_PAGES:
     render_collector_dashboard()
 else:
     render_landing_page()

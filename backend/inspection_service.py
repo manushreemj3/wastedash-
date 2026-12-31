@@ -16,9 +16,11 @@ Note: Does NOT implement customer suspension.
 """
 
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
@@ -79,6 +81,8 @@ def _serialize_inspection(
         "booking_id": pickup_id,
         "waste_type": doc.get("waste_type"),
         "expected_waste_type": doc.get("expected_waste_type"),
+        "submission_id": doc.get("submission_id"),
+        "submission_status": doc.get("submission_status"),
         "image_reference": doc.get("image_reference", ""),
         "ai_result": ai_result,
         "status": ai_result,
@@ -116,12 +120,41 @@ def inspect_booking_waste_image(
     image_source: str = "upload",
     waste_type: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Validate collector ownership for an active pickup, prevent duplicate
-    photo submission, run Gemini Vision inspection, preserve full history in
-    `waste_inspections`, and record distinct-pickup confirmed violations in
-    `customer_violations` (without customer suspension).
-    """
+    """Inspect one photo as a one-photo submission (legacy API compatibility)."""
+    submission = inspect_booking_waste_submission(
+        collector_id=collector_id,
+        booking_id=booking_id,
+        waste_type=waste_type,
+        photos=[
+            {
+                "bytes": image_bytes,
+                "filename": filename,
+                "image_source": image_source,
+            }
+        ],
+    )
+    result = dict(submission["photo_results"][0])
+    result.update(
+        {
+            "status": submission["status"],
+            "ai_result": submission["status"],
+            "counted_as_new_violation": submission["counted_as_new_violation"],
+            "customer_violation_count": submission["customer_violation_count"],
+            "customer_suspended": submission["customer_suspended"],
+            "suspension_expires_at": submission["suspension_expires_at"],
+        }
+    )
+    return result
+
+
+def inspect_booking_waste_submission(
+    collector_id: Any,
+    booking_id: Any,
+    photos: List[Dict[str, Any]],
+    waste_type: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+) -> Dict[str, Any]:
+    """Inspect and persist one complete set of photos for a booked type."""
     _require_collector(collector_id)
 
     booking = db.get_booking_by_id(booking_id)
@@ -134,8 +167,8 @@ def inspect_booking_waste_image(
     if booking.get("status") not in db.ACTIVE_BOOKING_STATUSES:
         raise InspectionValidationError("Waste inspection is only allowed on active (in_progress) pickups.")
 
-    if not image_bytes or not isinstance(image_bytes, (bytes, bytearray)):
-        raise InspectionValidationError("Image data is required for inspection.")
+    if not isinstance(photos, list) or not photos:
+        raise InspectionValidationError("A submission must contain at least one photo.")
 
     pickup_id = booking["id"]
     customer_id = booking.get("customer_id")
@@ -166,111 +199,201 @@ def inspect_booking_waste_image(
         if expected_waste_type is None:
             raise InspectionValidationError("The selected waste type is not part of this pickup.")
 
-    safe_filename = (filename or "waste_photo.jpg").strip()
-    image_hash = hashlib.sha256(bytes(image_bytes)).hexdigest()
-    image_reference = f"{image_source}:{safe_filename}#sha256:{image_hash[:16]}"
+    prepared_photos = []
+    seen_hashes = set()
+    transient_failure_ids = []
+    for photo in photos:
+        image_bytes = photo.get("bytes")
+        if not image_bytes or not isinstance(image_bytes, (bytes, bytearray)):
+            raise InspectionValidationError("Every photo in the submission must contain image data.")
+        safe_filename = str(photo.get("filename") or "waste_photo.jpg").strip()
+        image_source = str(photo.get("image_source") or "upload")
+        image_hash = hashlib.sha256(bytes(image_bytes)).hexdigest()
+        if image_hash in seen_hashes:
+            raise InspectionDuplicateError("The same photograph cannot be added twice to one submission.")
+        seen_hashes.add(image_hash)
 
-    # Prevent duplicate submission of the exact same photograph for the same pickup.
-    # Exception: if the previous attempt failed due to a transient Gemini API/rate-limit error,
-    # remove the failed fallback row so the collector can cleanly retry the same photo.
-    duplicate = db.find_duplicate_waste_inspection(pickup_id, collector_id, image_hash)
-    if duplicate is not None:
-        duplicate_type = str(
-            duplicate.get("waste_type") or duplicate.get("expected_waste_type") or ""
-        ).strip()
-        if duplicate_type.casefold() != expected_waste_type.casefold():
-            raise InspectionDuplicateError(
-                "This photograph was already used for a different waste type in this pickup."
+        duplicate = db.find_duplicate_waste_inspection(pickup_id, collector_id, image_hash)
+        if duplicate is not None:
+            duplicate_type = str(
+                duplicate.get("waste_type") or duplicate.get("expected_waste_type") or ""
+            ).strip()
+            if duplicate_type.casefold() != expected_waste_type.casefold():
+                raise InspectionDuplicateError(
+                    "This photograph was already used for a different waste type in this pickup."
+                )
+            is_transient_failure = (
+                duplicate.get("source") == "fallback"
+                and duplicate.get("error_code") in db.MANUAL_CHECK_ERROR_CODES
             )
-        is_transient_failure = (
-            duplicate.get("source") == "fallback"
-            and duplicate.get("error_code") in db.MANUAL_CHECK_ERROR_CODES
+            if is_transient_failure:
+                transient_failure_ids.append(duplicate.get("inspection_id"))
+            else:
+                raise InspectionDuplicateError(
+                    "This exact photograph has already been submitted for this pickup. "
+                    "Upload or capture a different angle if another inspection is needed."
+                )
+
+        prepared_photos.append(
+            {
+                "bytes": bytes(image_bytes),
+                "filename": safe_filename,
+                "image_source": image_source,
+                "image_hash": image_hash,
+            }
         )
-        if is_transient_failure:
-            db.delete_waste_inspection_by_id(duplicate.get("inspection_id"))
-        else:
-            raise InspectionDuplicateError(
-                "This exact photograph has already been submitted for this pickup. "
-                "Upload or capture a different angle if another inspection is needed."
+
+    for inspection_id in transient_failure_ids:
+        db.delete_waste_inspection_by_id(inspection_id)
+
+    ai_results = [None] * len(prepared_photos)
+
+    def _inspect_photo(index):
+        try:
+            return gemini_vision_service.inspect_waste_image(
+                image_bytes=prepared_photos[index]["bytes"],
+                expected_waste_type=expected_waste_type,
+            )
+        except TimeoutError:
+            return gemini_vision_service._make_uncertain_fallback(
+                "Inspection timed out. Please retry or verify manually.", error_code="api_error"
             )
 
-    ai_result = gemini_vision_service.inspect_waste_image(
-        image_bytes=bytes(image_bytes),
-        expected_waste_type=expected_waste_type,
+    # Keep results in submission order. Only count a photo once its last attempt finishes.
+    pending = range(len(prepared_photos))
+    completed_count = 0
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1)
+            futures = {executor.submit(_inspect_photo, index): index for index in pending}
+            pending = []
+            for future in as_completed(futures):
+                index = futures[future]
+                result = future.result()
+                if attempt == 0 and result.get("error_code") in ("rate_limited", "api_error", "timeout"):
+                    pending.append(index)
+                    continue
+                ai_results[index] = result
+                completed_count += 1
+                if progress_callback is not None:
+                    progress_callback(completed_count, len(prepared_photos))
+            if not pending:
+                break
+
+    submission_id = str(uuid.uuid4())
+    confirmed_indexes = [
+        index
+        for index, result in enumerate(ai_results)
+        if result["status"] == "confirmed" and db._inspection_resolves_waste_type(result)
+    ]
+    all_clean = all(
+        result["status"] == "not_detected" and db._inspection_resolves_waste_type(result)
+        for result in ai_results
     )
+    submission_status = "confirmed" if confirmed_indexes else "not_detected" if all_clean else "uncertain"
+    records = []
+    for photo, ai_result in zip(prepared_photos, ai_results):
+        now_str = datetime.now().isoformat(timespec="microseconds")
+        status_val = ai_result["status"]
+        category_val = ai_result["violation_category"]
+        confidence_val = float(ai_result["confidence_score"])
+        records.append(
+            {
+                "inspection_id": str(uuid.uuid4()),
+                "submission_id": submission_id,
+                "submission_photo_count": len(prepared_photos),
+                "submission_status": submission_status,
+                "customer_id": customer_id,
+                "collector_id": collector_id,
+                "pickup_id": pickup_id,
+                "booking_id": pickup_id,
+                "waste_type": expected_waste_type,
+                "expected_waste_type": expected_waste_type,
+                "image_reference": (
+                    f"{photo['image_source']}:{photo['filename']}#sha256:{photo['image_hash'][:16]}"
+                ),
+                "image_hash": photo["image_hash"],
+                "ai_result": status_val,
+                "status": status_val,
+                "visible_items": ai_result.get("visible_items", []),
+                "anomaly_description": ai_result["anomaly_description"],
+                "category": category_val,
+                "violation_category": category_val,
+                "confidence": confidence_val,
+                "confidence_score": confidence_val,
+                "explanation": ai_result["explanation"],
+                "model": ai_result.get("model"),
+                "source": ai_result.get("source", "gemini"),
+                "error_code": ai_result.get("error_code"),
+                "image_source": photo["image_source"],
+                "image_meta": {
+                    **dict(ai_result.get("image_meta") or {}),
+                    "filename": photo["filename"],
+                },
+                "timestamp": now_str,
+                "created_at": now_str,
+            }
+        )
 
-    now_str = datetime.now().isoformat(timespec="microseconds")
-    inspection_id = str(uuid.uuid4())
-    status_val = ai_result["status"]
-    category_val = ai_result["violation_category"]
-    confidence_val = float(ai_result["confidence_score"])
+    saved_records = []
+    for record in records:
+        try:
+            saved_records.append(db.create_waste_inspection(record))
+        except Exception as exc:
+            if "duplicate key" in str(exc).lower() or "e11000" in str(exc).lower():
+                raise InspectionDuplicateError(
+                    "This exact photograph has already been submitted for this pickup."
+                ) from exc
+            raise InspectionError("The photo submission could not be saved completely.") from exc
 
-    record = {
-        "inspection_id": inspection_id,
-        "customer_id": customer_id,
-        "collector_id": collector_id,
-        "pickup_id": pickup_id,
-        "booking_id": pickup_id,
-        "waste_type": expected_waste_type,
-        "expected_waste_type": expected_waste_type,
-        "image_reference": image_reference,
-        "image_hash": image_hash,
-        "ai_result": status_val,
-        "status": status_val,
-        "visible_items": ai_result.get("visible_items", []),
-        "anomaly_description": ai_result["anomaly_description"],
-        "category": category_val,
-        "violation_category": category_val,
-        "confidence": confidence_val,
-        "confidence_score": confidence_val,
-        "explanation": ai_result["explanation"],
-        "model": ai_result.get("model"),
-        "source": ai_result.get("source", "gemini"),
-        "error_code": ai_result.get("error_code"),
-        "image_source": image_source,
-        "image_meta": {
-            **dict(ai_result.get("image_meta") or {}),
-            "filename": safe_filename,
-        },
-        "timestamp": now_str,
-        "created_at": now_str,
-    }
-
-    try:
-        saved = db.create_waste_inspection(record)
-    except Exception as exc:
-        if "duplicate key" in str(exc).lower() or "e11000" in str(exc).lower():
-            raise InspectionDuplicateError("This exact photograph has already been submitted for this pickup.") from exc
-        saved = record
-
-    # Anomaly tracking: ONLY confirmed anomalies count, keyed by distinct pickup_id
     counted_as_new_violation = False
     customer_violation_count = 0
     suspension_info: Optional[Dict[str, Any]] = None
-    if status_val == "confirmed" and customer_id is not None:
+    if submission_status == "confirmed" and customer_id is not None:
+        confirmed_record = records[confirmed_indexes[0]]
         v_res = db.record_confirmed_pickup_violation(
             customer_id=customer_id,
             pickup_id=pickup_id,
-            inspection_id=inspection_id,
-            category=category_val,
-            anomaly_description=ai_result["anomaly_description"],
-            confidence=confidence_val,
-            timestamp=now_str,
+            inspection_id=confirmed_record["inspection_id"],
+            category=confirmed_record["category"],
+            anomaly_description=confirmed_record["anomaly_description"],
+            confidence=confirmed_record["confidence"],
+            timestamp=confirmed_record["timestamp"],
+            confirmed_photo_count=len(confirmed_indexes),
         )
         counted_as_new_violation = bool(v_res["is_new_pickup_violation"])
         customer_violation_count = int(v_res["violation_count"])
         suspension_info = v_res.get("suspension")
-    elif customer_id is not None:
-        summary = db.get_customer_violation_summary(customer_id)
-        customer_violation_count = int(summary["violation_count"])
-        suspension_info = db.get_customer_suspension_status(customer_id)
+    else:
+        if submission_status == "not_detected" and customer_id is not None:
+            db.reconcile_pickup_confirmed_violation(customer_id, pickup_id)
+        if customer_id is not None:
+            summary = db.get_customer_violation_summary(customer_id)
+            customer_violation_count = int(summary["violation_count"])
+            suspension_info = db.get_customer_suspension_status(customer_id)
 
-    return _serialize_inspection(
-        saved,
-        counted_as_new_violation=counted_as_new_violation,
-        customer_violation_count=customer_violation_count,
-        suspension=suspension_info,
-    )
+    serialized = [
+        _serialize_inspection(record)
+        for record in saved_records
+    ]
+    unresolved_photos = [
+        photo["filename"]
+        for photo, ai_result in zip(prepared_photos, ai_results)
+        if not db._inspection_resolves_waste_type(ai_result)
+    ]
+    return {
+        "submission_id": submission_id,
+        "status": submission_status,
+        "submission_status": submission_status,
+        "resolved": submission_status in ("confirmed", "not_detected"),
+        "unclear_photos": unresolved_photos,
+        "photo_results": serialized,
+        "counted_as_new_violation": counted_as_new_violation,
+        "customer_violation_count": customer_violation_count,
+        "customer_suspended": bool((suspension_info or {}).get("is_suspended", False)),
+        "suspension_expires_at": (suspension_info or {}).get("expires_at"),
+    }
 
 
 def resolve_inspection_manual_check(
@@ -347,6 +470,8 @@ def resolve_inspection_manual_check(
         violation_count = int(violation["violation_count"])
         suspension = violation.get("suspension")
     else:
+        if status == "not_detected" and booking.get("customer_id") is not None:
+            db.reconcile_pickup_confirmed_violation(booking["customer_id"], booking["id"])
         summary = db.get_customer_violation_summary(booking.get("customer_id"))
         violation_count = int(summary["violation_count"])
         suspension = db.get_customer_suspension_status(booking.get("customer_id"))

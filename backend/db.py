@@ -896,25 +896,106 @@ def _inspection_resolves_waste_type(inspection):
     )
 
 
-def _pending_booking_waste_types(booking, inspections, collector_id=None):
-    waste_types = _booking_waste_type_names(booking)
-    if not waste_types:
-        return ["Waste type not specified"]
-    pending = []
-    for waste_type in waste_types:
+def _summarize_inspection_submission(records):
+    photo_count = max(
+        (int(record.get("submission_photo_count") or 1) for record in records),
+        default=1,
+    )
+    confirmed_records = [
+        record
+        for record in records
+        if str(record.get("ai_result") or record.get("status") or "").lower() == "confirmed"
+        and _inspection_resolves_waste_type(record)
+    ]
+    complete = len(records) >= photo_count
+    if complete and confirmed_records:
+        status = "confirmed"
+    elif complete and len(records) == photo_count and all(
+        str(record.get("ai_result") or record.get("status") or "").lower() == "not_detected"
+        and _inspection_resolves_waste_type(record)
+        for record in records
+    ):
+        status = "not_detected"
+    else:
+        status = "uncertain"
+
+    unclear_photos = [
+        str((record.get("image_meta") or {}).get("filename") or "Unnamed photo")
+        for record in records
+        if not _inspection_resolves_waste_type(record)
+    ]
+    if not complete and not unclear_photos:
+        unclear_photos = [
+            str((record.get("image_meta") or {}).get("filename") or "Unnamed photo")
+            for record in records
+        ]
+    latest_record = records[0] if records else {}
+    return {
+        "submission_id": latest_record.get("submission_id") or latest_record.get("inspection_id"),
+        "status": status,
+        "ai_result": status,
+        "resolved": status in ("confirmed", "not_detected"),
+        "photo_count": len(records),
+        "expected_photo_count": photo_count,
+        "unclear_photos": unclear_photos,
+        "confirmed_record": confirmed_records[0] if confirmed_records else None,
+        "timestamp": latest_record.get("timestamp") or latest_record.get("created_at"),
+        "records": records,
+        "latest_record": latest_record,
+    }
+
+
+def get_inspection_submissions_by_type(booking, inspections, collector_id=None):
+    """Summarize pickup history into latest and latest-resolved submissions per waste type."""
+    submissions_by_type = {}
+    for waste_type in _booking_waste_type_names(booking):
         matching = [
             record
             for record in inspections
             if (collector_id is None or str(record.get("collector_id")) == str(collector_id))
             and _inspection_matches_waste_type(record, booking, waste_type)
         ]
-        if not matching or not _inspection_resolves_waste_type(matching[0]):
-            pending.append(waste_type)
-    return pending
+        grouped_records = {}
+        for record in matching:
+            submission_id = record.get("submission_id") or record.get("inspection_id")
+            grouped_records.setdefault(str(submission_id), []).append(record)
+        summaries = [
+            _summarize_inspection_submission(records)
+            for records in grouped_records.values()
+        ]
+        submissions_by_type[waste_type.casefold()] = {
+            "latest": summaries[0] if summaries else None,
+            "latest_resolved": next(
+                (summary for summary in summaries if summary["resolved"]),
+                None,
+            ),
+        }
+    return submissions_by_type
+
+
+def _latest_successful_inspections_by_type(booking, inspections, collector_id=None):
+    submissions_by_type = get_inspection_submissions_by_type(booking, inspections, collector_id)
+    return {
+        waste_type: submissions["latest_resolved"]
+        for waste_type, submissions in submissions_by_type.items()
+        if submissions["latest_resolved"] is not None
+    }
+
+
+def _pending_booking_waste_types(booking, inspections, collector_id=None):
+    waste_types = _booking_waste_type_names(booking)
+    if not waste_types:
+        return ["Waste type not specified"]
+    latest_by_type = _latest_successful_inspections_by_type(booking, inspections, collector_id)
+    return [
+        waste_type
+        for waste_type in waste_types
+        if waste_type.casefold() not in latest_by_type
+    ]
 
 
 def get_pending_waste_types(booking_id, collector_id=None):
-    """Return each booked waste type without an eligible Gemini or manual-check result."""
+    """Return booked types without a successful result, ignoring newer unresolved retakes."""
     if booking_id is None:
         return []
     db = get_db()
@@ -1142,6 +1223,7 @@ def record_confirmed_pickup_violation(
     anomaly_description,
     confidence,
     timestamp,
+    confirmed_photo_count=1,
 ):
     """
     Record a confirmed segregation violation keyed strictly by distinct (customer_id, pickup_id).
@@ -1152,6 +1234,7 @@ def record_confirmed_pickup_violation(
     db = get_db()
     cid = _normalize_id(customer_id)
     pid = _normalize_id(pickup_id)
+    photo_count = max(1, int(confirmed_photo_count))
 
     existing = db.customer_violations.find_one(
         {"$and": [_user_field_query("customer_id", cid), _user_field_query("pickup_id", pid)]}
@@ -1165,7 +1248,7 @@ def record_confirmed_pickup_violation(
                 "pickup_id": pid,
                 "first_inspection_id": str(inspection_id),
                 "latest_inspection_id": str(inspection_id),
-                "confirmed_photo_count": 1,
+                "confirmed_photo_count": photo_count,
                 "category": str(category),
                 "anomaly_description": str(anomaly_description),
                 "confidence": float(confidence),
@@ -1184,7 +1267,7 @@ def record_confirmed_pickup_violation(
                     "confidence": float(confidence),
                     "updated_at": timestamp,
                 },
-                "$inc": {"confirmed_photo_count": 1},
+                "$inc": {"confirmed_photo_count": photo_count},
             },
         )
 
@@ -1219,6 +1302,107 @@ def record_confirmed_pickup_violation(
         "violated_pickup_ids": post_summary["violated_pickup_ids"],
         "suspension": suspension_status,
     }
+
+
+def reconcile_pickup_confirmed_violation(customer_id, pickup_id):
+    """Keep the pickup violation record in sync with its latest successful type results."""
+    if customer_id is None or pickup_id is None:
+        return False
+
+    database = get_db()
+    cid = _normalize_id(customer_id)
+    pid = _normalize_id(pickup_id)
+    booking = database.bookings.find_one(_id_query(pid))
+    if not booking:
+        return False
+
+    pickup_clause = {
+        "$or": [
+            _user_field_query("pickup_id", pid),
+            _user_field_query("booking_id", pid),
+        ]
+    }
+    inspections = list(
+        database.waste_inspections.find(pickup_clause).sort(
+            [("timestamp", pymongo.DESCENDING), ("created_at", pymongo.DESCENDING)]
+        )
+    )
+    latest_by_type = _latest_successful_inspections_by_type(booking, inspections)
+    if len(latest_by_type) != len(_booking_waste_type_names(booking)):
+        return False
+    confirmed = [
+        submission
+        for submission in latest_by_type.values()
+        if submission["status"] == "confirmed"
+    ]
+    violation_query = {
+        "$and": [
+            _user_field_query("customer_id", cid),
+            _user_field_query("pickup_id", pid),
+        ]
+    }
+    existing = database.customer_violations.find_one(violation_query)
+
+    if confirmed:
+        if existing:
+            latest = max(
+                confirmed,
+                key=lambda submission: str(submission.get("timestamp") or ""),
+            )
+            latest_confirmed_record = latest["confirmed_record"] or latest["latest_record"]
+            database.customer_violations.update_one(
+                violation_query,
+                {
+                    "$set": {
+                        "latest_inspection_id": str(latest_confirmed_record.get("inspection_id")),
+                        "category": str(
+                            latest_confirmed_record.get("category")
+                            or latest_confirmed_record.get("violation_category")
+                            or "uncertain"
+                        ),
+                        "anomaly_description": str(latest_confirmed_record.get("anomaly_description") or ""),
+                        "confidence": float(
+                            latest_confirmed_record.get("confidence")
+                            or latest_confirmed_record.get("confidence_score")
+                            or 0.0
+                        ),
+                        "updated_at": latest_confirmed_record.get("timestamp")
+                        or latest_confirmed_record.get("created_at"),
+                    }
+                },
+            )
+        return False
+
+    if not existing:
+        return False
+
+    suspensions = database.customer_suspensions.find(_user_field_query("customer_id", cid))
+    already_actioned = any(
+        pid in {
+            _normalize_id(actioned_pid)
+            for actioned_pid in (suspension.get("related_pickup_ids") or [])
+        }
+        for suspension in suspensions
+    )
+    if already_actioned:
+        return False
+
+    deleted = database.customer_violations.delete_one(violation_query)
+    if deleted.deleted_count == 0:
+        return False
+
+    summary = get_customer_violation_summary(cid)
+    database.users.update_one(
+        _id_query(cid),
+        {
+            "$set": {
+                "violation_count": summary["violation_count"],
+                "violated_pickup_ids": summary["violated_pickup_ids"],
+            }
+        },
+    )
+    return True
+
 
 def get_customer_violation_summary(customer_id):
     """
@@ -1433,16 +1617,18 @@ def evaluate_and_apply_customer_suspension(customer_id, now=None):
 
 def _pickup_has_confirmed_violation(db, customer_id, pickup_id):
     """Return True if this pickup has a verified segregation violation."""
-    cid = _normalize_id(customer_id)
     pid = _normalize_id(pickup_id)
-    if db.customer_violations.find_one(
-        {"$and": [_user_field_query("customer_id", cid), _user_field_query("pickup_id", pid)]}
-    ) is not None:
-        return True
+    booking = db.bookings.find_one(_id_query(pid))
+    if not booking or str(booking.get("customer_id")) != str(customer_id):
+        return False
     pickup_clause = {"$or": [_user_field_query("pickup_id", pid), _user_field_query("booking_id", pid)]}
-    return db.waste_inspections.find_one(
-        {"$and": [pickup_clause, {"$or": [{"ai_result": "confirmed"}, {"status": "confirmed"}]}]}
-    ) is not None
+    inspections = list(
+        db.waste_inspections.find(pickup_clause).sort(
+            [("timestamp", pymongo.DESCENDING), ("created_at", pymongo.DESCENDING)]
+        )
+    )
+    latest_by_type = _latest_successful_inspections_by_type(booking, inspections, booking.get("collector_id"))
+    return any(submission["status"] == "confirmed" for submission in latest_by_type.values())
 
 
 def _pickup_is_verified_perfect(db, customer_id, pickup_id, has_violation):
@@ -1462,21 +1648,15 @@ def _pickup_is_verified_perfect(db, customer_id, pickup_id, has_violation):
             [("timestamp", pymongo.DESCENDING), ("created_at", pymongo.DESCENDING)]
         )
     )
-    for waste_type in waste_types:
-        matching = [
-            record
-            for record in inspections
-            if str(record.get("collector_id")) == str(booking.get("collector_id"))
-            and _inspection_matches_waste_type(record, booking, waste_type)
-        ]
-        latest = matching[0] if matching else None
-        if (
-            latest is None
-            or str(latest.get("ai_result") or latest.get("status") or "").lower() != "not_detected"
-            or not _inspection_resolves_waste_type(latest)
-        ):
-            return False
-    return True
+    latest_by_type = _latest_successful_inspections_by_type(
+        booking,
+        inspections,
+        booking.get("collector_id"),
+    )
+    return len(latest_by_type) == len(waste_types) and all(
+        submission["status"] == "not_detected"
+        for submission in latest_by_type.values()
+    )
 
 
 def process_pickup_rewards(pickup_id, customer_id, timestamp=None):

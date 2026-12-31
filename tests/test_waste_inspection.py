@@ -12,6 +12,7 @@ Covers:
 import io
 import json
 import sys
+import threading
 from types import SimpleNamespace
 from pathlib import Path
 import unittest
@@ -267,6 +268,247 @@ class TestInspectionServiceAndEndpoint(unittest.TestCase):
         booking_doc["waste_type"] = "Wet waste + Dry waste"
         self.fake_db.bookings.update_one({"id": self.booking_id}, {"$set": booking_doc})
 
+    def test_multi_photo_submission_runs_in_parallel_and_counts_pickup_once(self):
+        first_image = _make_sample_image_bytes(variant=3)
+        second_image = _make_sample_image_bytes(variant=4)
+        barrier = threading.Barrier(2)
+        inspected_images = []
+        original_record_violation = db.record_confirmed_pickup_violation
+
+        def fake_inspect(image_bytes, expected_waste_type=None):
+            barrier.wait(timeout=3)
+            inspected_images.append(image_bytes)
+            status = "confirmed" if image_bytes == first_image else "uncertain"
+            return {
+                "status": status,
+                "visible_items": ["mixed materials"] if status == "confirmed" else [],
+                "anomaly_description": "Mixed materials visible." if status == "confirmed" else "Unclear photo.",
+                "violation_category": "mixed_waste" if status == "confirmed" else "uncertain",
+                "confidence_score": 0.9 if status == "confirmed" else 0.3,
+                "explanation": "Test inspection result.",
+                "source": "gemini",
+                "model": "gemini-test",
+                "error_code": None,
+                "image_meta": {},
+            }
+
+        def count_after_all_photos_are_checked(*args, **kwargs):
+            self.assertEqual(len(inspected_images), 2)
+            return original_record_violation(*args, **kwargs)
+
+        progress = []
+        with patch.object(gemini_vision_service, "inspect_waste_image", side_effect=fake_inspect), \
+             patch.object(
+                 db,
+                 "record_confirmed_pickup_violation",
+                 side_effect=count_after_all_photos_are_checked,
+             ):
+            result = inspection_service.inspect_booking_waste_submission(
+                collector_id=self.coll_id,
+                booking_id=self.booking_id,
+                waste_type="Wet waste",
+                photos=[
+                    {"bytes": first_image, "filename": "mixed.jpg", "image_source": "upload"},
+                    {"bytes": second_image, "filename": "unclear.jpg", "image_source": "camera"},
+                ],
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+
+        history = db.get_waste_inspections_for_pickup(self.booking_id)
+        self.assertEqual(result["status"], "confirmed")
+        self.assertTrue(result["resolved"])
+        self.assertEqual(len(result["photo_results"]), 2)
+        self.assertEqual(result["unclear_photos"], ["unclear.jpg"])
+        self.assertEqual(len({record["submission_id"] for record in history}), 1)
+        self.assertEqual({record["submission_id"] for record in result["photo_results"]}, {result["submission_id"]})
+        self.assertEqual(sorted(progress), [(1, 2), (2, 2)])
+        self.assertTrue(result["counted_as_new_violation"])
+        self.assertEqual(len(self.fake_db.customer_violations.docs), 1)
+        self.assertEqual(self.fake_db.customer_violations.docs[0]["confirmed_photo_count"], 1)
+        self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), [])
+
+    def test_uncertain_submission_keeps_previous_resolved_submission(self):
+        clean = json.dumps(
+            {
+                "status": "not_detected",
+                "visible_items": ["paper"],
+                "anomaly_description": "None",
+                "violation_category": "none",
+                "confidence_score": 0.9,
+                "explanation": "The photo is clean.",
+            }
+        )
+        uncertain = json.dumps(
+            {
+                "status": "uncertain",
+                "visible_items": [],
+                "anomaly_description": "Blurred",
+                "violation_category": "uncertain",
+                "confidence_score": 0.3,
+                "explanation": "The photos are unclear.",
+            }
+        )
+        with patch.object(gemini_vision_service, "_get_gemini_config", return_value=("fake-key", "gemini-test")), \
+             patch.object(gemini_vision_service, "_call_gemini_vision_api", side_effect=[
+                 (clean, "gemini-test"),
+                 (uncertain, "gemini-test"),
+                 (uncertain, "gemini-test"),
+             ]):
+            first = inspection_service.inspect_booking_waste_image(
+                self.coll_id,
+                self.booking_id,
+                _make_sample_image_bytes(variant=5),
+                "previous-clean.jpg",
+            )
+            latest = inspection_service.inspect_booking_waste_submission(
+                collector_id=self.coll_id,
+                booking_id=self.booking_id,
+                waste_type="Wet waste",
+                photos=[
+                    {"bytes": _make_sample_image_bytes(variant=6), "filename": "blur-one.jpg"},
+                    {"bytes": _make_sample_image_bytes(variant=7), "filename": "blur-two.jpg"},
+                ],
+            )
+
+        history = db.get_waste_inspections_for_pickup(self.booking_id)
+        summaries = db.get_inspection_submissions_by_type(
+            db.get_booking_by_id(self.booking_id),
+            history,
+            collector_id=self.coll_id,
+        )["wet waste"]
+        self.assertEqual(latest["status"], "uncertain")
+        self.assertFalse(latest["resolved"])
+        self.assertEqual(latest["unclear_photos"], ["blur-one.jpg", "blur-two.jpg"])
+        self.assertEqual(summaries["latest"]["submission_id"], latest["submission_id"])
+        self.assertEqual(summaries["latest"]["status"], "uncertain")
+        self.assertEqual(summaries["latest_resolved"]["submission_id"], first["submission_id"])
+        self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), [])
+        self.assertTrue(db.complete_booking(self.booking_id, self.coll_id))
+
+    def test_clean_multi_photo_retake_clears_violation_and_rewards_perfect_pickup(self):
+        confirmed = json.dumps(
+            {
+                "status": "confirmed",
+                "visible_items": ["plastic wrapper"],
+                "anomaly_description": "Plastic wrapper mixed with wet waste.",
+                "violation_category": "mixed_waste",
+                "confidence_score": 0.9,
+                "explanation": "A plastic wrapper is visible.",
+            }
+        )
+        clean = json.dumps(
+            {
+                "status": "not_detected",
+                "visible_items": ["vegetable peels"],
+                "anomaly_description": "None",
+                "violation_category": "none",
+                "confidence_score": 0.92,
+                "explanation": "The photos are clean.",
+            }
+        )
+        with patch.object(gemini_vision_service, "_get_gemini_config", return_value=("fake-key", "gemini-test")), \
+             patch.object(gemini_vision_service, "_call_gemini_vision_api", side_effect=[
+                 (confirmed, "gemini-test"),
+                 (confirmed, "gemini-test"),
+                 (clean, "gemini-test"),
+                 (clean, "gemini-test"),
+             ]):
+            first = inspection_service.inspect_booking_waste_submission(
+                collector_id=self.coll_id,
+                booking_id=self.booking_id,
+                waste_type="Wet waste",
+                photos=[
+                    {"bytes": _make_sample_image_bytes(variant=8), "filename": "violation-one.jpg"},
+                    {"bytes": _make_sample_image_bytes(variant=9), "filename": "violation-two.jpg"},
+                ],
+            )
+            retake = inspection_service.inspect_booking_waste_submission(
+                self.coll_id,
+                self.booking_id,
+                [
+                    {"bytes": _make_sample_image_bytes(variant=10), "filename": "clean-one.jpg"},
+                    {"bytes": _make_sample_image_bytes(variant=11), "filename": "clean-two.jpg"},
+                ],
+                waste_type="Wet waste",
+            )
+
+        self.assertEqual(first["status"], "confirmed")
+        self.assertEqual(retake["status"], "not_detected")
+        self.assertFalse(retake["counted_as_new_violation"])
+        self.assertEqual(self.fake_db.customer_violations.docs, [])
+        self.assertEqual(len(db.get_waste_inspections_for_pickup(self.booking_id)), 4)
+        self.assertTrue(db.complete_booking(self.booking_id, self.coll_id))
+        rewards = db.get_customer_rewards_summary(self.cust_id)
+        self.assertEqual(rewards["perfect_collections_count"], 1)
+
+    def test_duplicate_photo_within_submission_is_rejected(self):
+        repeated_image = _make_sample_image_bytes(variant=12)
+        with self.assertRaises(inspection_service.InspectionDuplicateError):
+            inspection_service.inspect_booking_waste_submission(
+                self.coll_id,
+                self.booking_id,
+                photos=[
+                    {"bytes": repeated_image, "filename": "same-a.jpg"},
+                    {"bytes": repeated_image, "filename": "same-b.jpg"},
+                ],
+                waste_type="Wet waste",
+            )
+        with self.assertRaises(inspection_service.InspectionValidationError):
+            inspection_service.inspect_booking_waste_submission(
+                self.coll_id,
+                self.booking_id,
+                photos=[],
+                waste_type="Wet waste",
+            )
+        self.assertEqual(self.fake_db.waste_inspections.docs, [])
+
+    def test_large_submission_queues_photos_and_retries_only_transient_failures(self):
+        photos = [
+            {"bytes": _make_sample_image_bytes(variant=i), "filename": f"{i}.jpg",
+             "image_source": "camera" if i % 2 else "upload"}
+            for i in range(10)
+        ]
+        attempts = dict.fromkeys((photo["bytes"] for photo in photos), 0)
+        progress = []
+        barrier = threading.Barrier(3)
+        lock = threading.Lock()
+        active = peak = 0
+
+        def inspect(image_bytes, expected_waste_type):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                attempts[image_bytes] += 1
+                first_wave = sum(attempts.values()) <= 3
+            try:
+                if first_wave:
+                    barrier.wait(timeout=3)
+                if attempts[image_bytes] == 1:
+                    if image_bytes == photos[0]["bytes"]:
+                        raise TimeoutError()
+                    if image_bytes == photos[1]["bytes"]:
+                        return gemini_vision_service._make_uncertain_fallback("Busy", "rate_limited")
+                return dict(status="not_detected", violation_category="none", confidence_score=0.9,
+                            anomaly_description="None", explanation="Clean", source="gemini")
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(gemini_vision_service, "inspect_waste_image", side_effect=inspect):
+            result = inspection_service.inspect_booking_waste_submission(
+                self.coll_id, self.booking_id, photos,
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+        self.assertEqual(peak, 3)
+        self.assertEqual(list(attempts.values()), [2, 2] + [1] * 8)
+        self.assertEqual(progress, [(i, 10) for i in range(1, 11)])
+        self.assertEqual(result["status"], "not_detected")
+        self.assertEqual([r["image_meta"]["filename"] for r in result["photo_results"]],
+                         [photo["filename"] for photo in photos])
+        self.assertEqual(len(db.get_waste_inspections_for_pickup(self.booking_id)), 10)
+        self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), [])
+
     def test_each_booked_type_needs_its_own_inspection_and_violation_counts_once(self):
         self._make_booking_multi_type()
         violation = json.dumps(
@@ -338,7 +580,7 @@ class TestInspectionServiceAndEndpoint(unittest.TestCase):
                 )
             call.assert_called_once()
 
-    def test_latest_uncertain_result_keeps_that_type_pending_until_retake(self):
+    def test_failed_retake_keeps_latest_successful_result_and_allows_completion(self):
         clean = json.dumps(
             {
                 "status": "not_detected",
@@ -363,7 +605,6 @@ class TestInspectionServiceAndEndpoint(unittest.TestCase):
              patch.object(gemini_vision_service, "_call_gemini_vision_api", side_effect=[
                  (clean, "gemini-test"),
                  (uncertain, "gemini-test"),
-                 (clean, "gemini-test"),
              ]):
             inspection_service.inspect_booking_waste_image(
                 self.coll_id, self.booking_id, _make_sample_image_bytes(variant=11), "clean.jpg"
@@ -372,14 +613,88 @@ class TestInspectionServiceAndEndpoint(unittest.TestCase):
             inspection_service.inspect_booking_waste_image(
                 self.coll_id, self.booking_id, _make_sample_image_bytes(variant=12), "blurry.jpg"
             )
-            self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), ["Wet waste"])
-            self.assertFalse(db.complete_booking(self.booking_id, self.coll_id))
+        self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), [])
+        self.assertEqual(len(db.get_waste_inspections_for_pickup(self.booking_id)), 2)
+        self.assertTrue(db.complete_booking(self.booking_id, self.coll_id))
+
+    def test_successful_clean_retake_clears_only_current_pickup_violation(self):
+        self._make_booking_multi_type()
+        confirmed = json.dumps(
+            {
+                "status": "confirmed",
+                "visible_items": ["plastic wrapper"],
+                "anomaly_description": "Plastic wrapper mixed with wet waste.",
+                "violation_category": "mixed_waste",
+                "confidence_score": 0.9,
+                "explanation": "A plastic wrapper is visible.",
+            }
+        )
+        clean = json.dumps(
+            {
+                "status": "not_detected",
+                "visible_items": ["vegetable peels"],
+                "anomaly_description": "None",
+                "violation_category": "none",
+                "confidence_score": 0.92,
+                "explanation": "The waste is properly segregated.",
+            }
+        )
+        uncertain = json.dumps(
+            {
+                "status": "uncertain",
+                "visible_items": [],
+                "anomaly_description": "Unclear image",
+                "violation_category": "uncertain",
+                "confidence_score": 0.3,
+                "explanation": "The image is unclear.",
+            }
+        )
+        with patch.object(gemini_vision_service, "_get_gemini_config", return_value=("fake-key", "gemini-test")), \
+             patch.object(gemini_vision_service, "_call_gemini_vision_api", side_effect=[
+                 (confirmed, "gemini-test"),
+                 (confirmed, "gemini-test"),
+                 (uncertain, "gemini-test"),
+                 (clean, "gemini-test"),
+                 (clean, "gemini-test"),
+             ]):
             inspection_service.inspect_booking_waste_image(
-                self.coll_id, self.booking_id, _make_sample_image_bytes(variant=13), "retake.jpg"
+                self.coll_id, self.booking_id, _make_sample_image_bytes(variant=5),
+                "wet-violation.jpg", waste_type="Wet waste",
+            )
+            inspection_service.inspect_booking_waste_image(
+                self.coll_id, self.booking_id, _make_sample_image_bytes(variant=6),
+                "dry-violation.jpg", waste_type="Dry waste",
+            )
+            self.assertEqual(db.get_customer_violation_summary(self.cust_id)["violation_count"], 1)
+
+            failed_retake = inspection_service.inspect_booking_waste_image(
+                self.coll_id, self.booking_id, _make_sample_image_bytes(variant=7),
+                "wet-unclear.jpg", waste_type="Wet waste",
+            )
+            self.assertEqual(failed_retake["status"], "uncertain")
+            self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), [])
+            self.assertEqual(len(self.fake_db.customer_violations.docs), 1)
+
+            inspection_service.inspect_booking_waste_image(
+                self.coll_id, self.booking_id, _make_sample_image_bytes(variant=8),
+                "wet-clean.jpg", waste_type="Wet waste",
+            )
+            self.assertEqual(db.get_customer_violation_summary(self.cust_id)["violation_count"], 1)
+            self.assertEqual(len(self.fake_db.customer_violations.docs), 1)
+
+            inspection_service.inspect_booking_waste_image(
+                self.coll_id, self.booking_id, _make_sample_image_bytes(variant=9),
+                "dry-clean.jpg", waste_type="Dry waste",
             )
 
+        self.assertEqual(db.get_customer_violation_summary(self.cust_id)["violation_count"], 0)
+        self.assertEqual(self.fake_db.customer_violations.docs, [])
+        self.assertEqual(len(db.get_waste_inspections_for_pickup(self.booking_id)), 5)
         self.assertEqual(db.get_pending_waste_types(self.booking_id, self.coll_id), [])
-        self.assertTrue(db.complete_booking(self.booking_id, self.coll_id))
+        self.assertTrue(
+            db.complete_booking(self.booking_id, self.coll_id),
+            db.get_booking_by_id(self.booking_id),
+        )
 
     def test_api_failure_requires_explicit_manual_check_before_completion(self):
         self._make_booking_multi_type()
@@ -737,6 +1052,28 @@ class TestInspectionServiceAndEndpoint(unittest.TestCase):
             self.assertTrue(r3_extra["customer_suspended"])
             self.assertEqual(len(self.fake_db.customer_suspensions.docs), 1)
 
+            clean_retake = json.dumps(
+                {
+                    "status": "not_detected",
+                    "visible_items": ["food scraps"],
+                    "anomaly_description": "None",
+                    "violation_category": "none",
+                    "confidence_score": 0.94,
+                    "explanation": "The waste is properly segregated.",
+                }
+            )
+            with patch.object(
+                gemini_vision_service,
+                "_call_gemini_vision_api",
+                return_value=(clean_retake, "gemini-3.8-flash"),
+            ):
+                inspection_service.inspect_booking_waste_image(
+                    self.coll_id, p3, _make_sample_image_bytes(variant=15), "p3_clean_retake.jpg", "camera"
+                )
+            self.assertTrue(
+                any(record["pickup_id"] == p3 for record in self.fake_db.customer_violations.docs)
+            )
+
             # Explicitly complete pickup 3
             self.assertTrue(db.complete_booking(p3, self.coll_id))
             self.assertEqual(db.get_booking_by_id(p3)["status"], "completed")
@@ -773,7 +1110,7 @@ class TestInspectionServiceAndEndpoint(unittest.TestCase):
 
         # Collector inspection history & customer compliance overview return complete preserved records
         coll_hist = inspection_service.get_collector_inspection_history(self.coll_id)
-        self.assertEqual(len(coll_hist), 3)
+        self.assertEqual(len(coll_hist), 4)
         cust_comp = inspection_service.get_customer_compliance_overview(self.cust_id)
         self.assertEqual(cust_comp["violation_count"], 0)
         self.assertEqual(len(cust_comp["violations"]), 3)

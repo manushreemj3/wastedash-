@@ -17,6 +17,7 @@ import json
 import os
 import random
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 from contextlib import redirect_stdout
 from io import StringIO
@@ -142,6 +143,13 @@ class _FakeCollection:
                     doc.update(update["$set"])
                 modified_count += 1
         return _FakeUpdateResult(modified_count)
+
+    def delete_one(self, query):
+        for index, doc in enumerate(self.docs):
+            if self._matches(doc, query):
+                del self.docs[index]
+                return SimpleNamespace(deleted_count=1)
+        return SimpleNamespace(deleted_count=0)
 
     def create_index(self, keys, **kwargs):
         return kwargs.get("name", str(keys))

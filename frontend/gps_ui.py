@@ -440,17 +440,18 @@ def render_collector_gps_broadcaster(
     <head>
       <meta charset="utf-8" />
       <style>
+        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap');
         body {{
           margin: 0;
           padding: 0;
-          font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+          font-family: 'Poppins', -apple-system, BlinkMacSystemFont, sans-serif;
           background: transparent;
-          color: #172D21;
+          color: #14210f;
         }}
         .gps-card {{
-          background: #F4F9F5;
-          border: 1px solid #CDE2D4;
-          border-radius: 16px;
+          background: #FFFFFF;
+          border: 1px solid #D8E3D7;
+          border-radius: 14px;
           padding: 14px 16px;
         }}
         .gps-head {{
@@ -462,8 +463,8 @@ def render_collector_gps_broadcaster(
         }}
         .gps-badge {{
           display: inline-block;
-          background: #EAF7EE;
-          color: #1B4332;
+          background: #d8ead9;
+          color: #15422C;
           padding: 4px 10px;
           border-radius: 999px;
           font-size: 11px;
@@ -471,9 +472,9 @@ def render_collector_gps_broadcaster(
           letter-spacing: 0.03em;
         }}
         .gps-badge.live {{
-          background: #E8F5E9;
-          color: #2E7D32;
-          border: 1px solid #A5D6A7;
+          background: #d8ead9;
+          color: #15422C;
+          border: 1px solid #a9d6ae;
         }}
         .gps-badge.warn {{
           background: #FFF8E1;
@@ -488,7 +489,7 @@ def render_collector_gps_broadcaster(
         .gps-title {{
           font-weight: 700;
           font-size: 15px;
-          color: #16382B;
+          color: #14210f;
           margin-top: 6px;
         }}
         .gps-controls {{
@@ -499,20 +500,21 @@ def render_collector_gps_broadcaster(
         }}
         .gps-btn {{
           border: none;
-          border-radius: 10px;
+          border-radius: 999px;
           padding: 8px 14px;
           font-size: 13px;
           font-weight: 700;
+          font-family: 'Poppins', sans-serif;
           cursor: pointer;
         }}
         .gps-btn-start {{
-          background: linear-gradient(135deg, #1B4332 0%, #2D6A4F 100%);
+          background: #0F3321;
           color: #FFFFFF;
         }}
         .gps-btn-stop {{
           background: #FFFFFF;
-          color: #B71C1C;
-          border: 1px solid #EF9A9A;
+          color: #14210f;
+          border: 1px solid #738a76;
         }}
         .gps-btn:disabled {{
           opacity: 0.5;
@@ -521,7 +523,7 @@ def render_collector_gps_broadcaster(
         .gps-status {{
           margin-top: 10px;
           font-size: 12.5px;
-          color: #355245;
+          color: #14210f;
           line-height: 1.45;
         }}
       </style>
@@ -893,6 +895,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
       <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
       <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
       <style>
+        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap');
         html, body {{
           width: 100%;
           height: 100%;
@@ -901,16 +904,16 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
         body {{
           margin: 0;
           padding: 0;
-          font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+          font-family: 'Poppins', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
           background: transparent;
-          color: #172D21;
+          color: #14210f;
         }}
         .map-wrap {{
           box-sizing: border-box;
           width: 100%;
           height: 100%;
           background: #FFFFFF;
-          border: 1px solid #CDE2D4;
+          border: 1px solid #D8E3D7;
           border-radius: 14px;
           padding: 8px 10px;
           display: flex;
@@ -940,7 +943,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           align-items: center;
           justify-content: center;
           color: #FFFFFF;
-          background: #1B4332;
+          background: #15422C;
         }}
         .collector-avatar svg {{
           width: 21px;
@@ -951,7 +954,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           min-width: 0;
         }}
         .collector-name {{
-          color: #16382B;
+          color: #14210f;
           font-size: 13px;
           font-weight: 700;
           line-height: 1.25;
@@ -961,7 +964,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
         }}
         .map-status {{
           margin-top: 2px;
-          color: #52796F;
+          color: #738a76;
           font-size: 11.5px;
           line-height: 1.25;
         }}
@@ -979,7 +982,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
         }}
         .map-pill.live {{
           background: #E8F5E9;
-          color: #1B4332;
+          color: #15422C;
         }}
         .map-pill.reconnecting {{
           background: #FFF8E1;
@@ -1016,7 +1019,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           height: 100%;
           min-height: 360px;
           border-radius: 12px;
-          border: 1px solid #E3ECE5;
+          border: 1px solid #D8E3D7;
           box-sizing: border-box;
           display: none;
         }}
@@ -1029,7 +1032,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           padding: 20px;
           box-sizing: border-box;
           background: #F8FAF7;
-          border: 1px dashed #CDE2D4;
+          border: 1px dashed #D8E3D7;
           border-radius: 12px;
           text-align: center;
           color: #52796F;
@@ -1041,13 +1044,13 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           top: 10px;
           right: 10px;
           z-index: 1000;
-          border: 1px solid #CDE2D4;
+          border: 1px solid #D8E3D7;
           border-radius: 8px;
           padding: 7px 10px;
           background: #FFFFFF;
-          color: #1B4332;
+          color: #15422C;
           box-shadow: 0 1px 5px rgba(15, 41, 30, 0.16);
-          font: 600 11px 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+          font: 600 11px 'Poppins', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
           cursor: pointer;
         }}
         .wd-van-marker-shell {{
@@ -1063,7 +1066,7 @@ def render_customer_live_map(pickup_id: int, user: Dict[str, Any], collector_nam
           box-sizing: border-box;
           border: 3px solid #FFFFFF;
           border-radius: 50%;
-          background: #1B4332;
+          background: #15422C;
           box-shadow: 0 2px 8px rgba(15, 41, 30, 0.35);
         }}
         .wd-van-marker svg {{
